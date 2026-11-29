@@ -22,6 +22,8 @@ export const VideoCard: React.FC<VideoCardProps> = ({
           <img
             src={video.thumbnail}
             alt={video.title}
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
             onError={(e) => {
@@ -62,6 +64,8 @@ export const VideoCard: React.FC<VideoCardProps> = ({
         <img
           src={video.thumbnail}
           alt={video.title}
+          loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
           onError={(e) => {
@@ -80,6 +84,8 @@ export const VideoCard: React.FC<VideoCardProps> = ({
             <img
               src={video.channelAvatar}
               alt={video.channel}
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
               onError={(e) => {

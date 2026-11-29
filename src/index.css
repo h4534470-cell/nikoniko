@@ -20,6 +20,7 @@
   --accent-soft: rgba(2, 132, 199, 0.12);
 }
 
+:root.niconico-theme,
 body.niconico-theme {
   --bg-page: #181818;
   --bg-header: #252525;
@@ -1159,6 +1160,10 @@ video {
   z-index: 8;
 }
 
+.nico-comment-layer.is-paused .nico-flow-comment {
+  animation-play-state: paused !important;
+}
+
 .nico-flow-comment {
   position: absolute;
   white-space: nowrap;
@@ -1167,7 +1172,10 @@ video {
   font-weight: 700;
   line-height: 1.15;
   text-shadow: 2px 2px 3px #000, -2px -2px 3px #000, 2px -2px 3px #000, -2px 2px 3px #000;
-  animation: nico-flow 7.5s linear forwards;
+  animation-name: nico-flow;
+  animation-duration: 8s;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
   will-change: transform, left;
   pointer-events: none;
   user-select: none;
@@ -1176,24 +1184,72 @@ video {
 @keyframes nico-flow {
   0% {
     left: 100%;
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
   }
   100% {
     left: 0%;
-    transform: translateX(-100%);
+    transform: translate3d(-100%, 0, 0);
   }
 }
 
-#video-container-inner:fullscreen, #video-container-inner:-webkit-full-screen {
+@keyframes nico-flow-ltr {
+  0% {
+    left: 0%;
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    left: 100%;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+#video-container-inner:fullscreen,
+#video-container-inner:-webkit-full-screen,
+#video-container-inner.pseudo-fullscreen {
   width: 100vw;
+  width: 100%;
   height: 100vh;
+  height: 100dvh;
   max-width: none;
+  max-height: none;
   aspect-ratio: auto;
   border-radius: 0;
+  margin: 0;
   background: #000;
 }
 
-#video-container-inner:fullscreen video, #video-container-inner:-webkit-full-screen video {
+#video-container-inner.pseudo-fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 9999;
+}
+
+body.pseudo-fullscreen-active .zero-header,
+body.pseudo-fullscreen-active .bottom-nav,
+body.pseudo-fullscreen-active .sidebar {
+  display: none !important;
+}
+
+body.pseudo-fullscreen-active .container {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  min-height: 100dvh !important;
+}
+
+body.pseudo-fullscreen-active .main-content {
+  overflow: visible !important;
+  padding: 0 !important;
+}
+
+#video-container-inner:fullscreen video,
+#video-container-inner:-webkit-full-screen video,
+#video-container-inner.pseudo-fullscreen video,
+#video-container-inner:fullscreen iframe,
+#video-container-inner:-webkit-full-screen iframe,
+#video-container-inner.pseudo-fullscreen iframe {
   position: relative;
   z-index: 1;
   width: 100%;
@@ -1202,21 +1258,81 @@ video {
 }
 
 #video-container-inner:fullscreen .nico-comment-layer,
-#video-container-inner:-webkit-full-screen .nico-comment-layer {
+#video-container-inner:-webkit-full-screen .nico-comment-layer,
+#video-container-inner.pseudo-fullscreen .nico-comment-layer {
   z-index: 15;
   inset: 0;
 }
 
 #video-container-inner:fullscreen .nico-flow-comment,
-#video-container-inner:-webkit-full-screen .nico-flow-comment {
-  font-size: clamp(24px, 2.8vw, 42px);
+#video-container-inner:-webkit-full-screen .nico-flow-comment,
+#video-container-inner.pseudo-fullscreen .nico-flow-comment {
+  font-size: clamp(22px, 2.8vw, 40px);
 }
 
-#video-container-inner:fullscreen .video-subtitle-overlay,
-#video-container-inner:-webkit-full-screen .video-subtitle-overlay {
-  z-index: 16;
-  bottom: 68px;
-  font-size: clamp(16px, 2.1vw, 26px);
+.player-custom-controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 22;
+  padding: 28px max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.88), rgba(0, 0, 0, 0.45) 60%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #ffffff;
+}
+
+.player-custom-seek-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.player-custom-seek-slider {
+  flex: 1;
+  accent-color: #38bdf8;
+  height: 4px;
+  cursor: pointer;
+}
+
+.player-custom-btn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.player-custom-btn-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.player-ctl-btn {
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+  border-radius: 8px;
+  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.player-ctl-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.player-ctl-btn.active {
+  background: rgba(56, 189, 248, 0.34);
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #e0f2fe;
 }
 
 /* Modals */
@@ -2469,31 +2585,6 @@ body.niconico-theme .quota-fallback-banner {
 .quota-fallback-actions .close-quota-btn {
   border-color: transparent;
   opacity: 0.8;
-}
-
-/* Video Subtitle Overlay */
-.video-subtitle-overlay {
-  position: absolute;
-  left: 50%;
-  bottom: 52px;
-  transform: translateX(-50%);
-  max-width: min(88%, 740px);
-  padding: 7px 16px;
-  border-radius: 8px;
-  background: rgba(8, 10, 15, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #ffffff;
-  font-size: clamp(14px, 1.85vw, 21px);
-  font-weight: 700;
-  line-height: 1.5;
-  letter-spacing: 0.015em;
-  text-align: center;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.9);
-  pointer-events: none;
-  z-index: 12;
-  white-space: pre-line;
-  word-break: break-word;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
 }
 
 /* Live Search Conversion Banner */

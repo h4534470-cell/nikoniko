@@ -2,7 +2,9 @@
 <html lang="ja">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#7a7a7a">
     <title>ZERO-ニコ動</title>
     <meta name="description" content="ニコニコ動画・生放送の動画検索・再生・弾幕コメント・保存に対応した動画クライアント">
     <meta property="og:title" content="ZERO-ニコ動">
@@ -13,6 +15,26 @@
     <meta name="twitter:card" content="summary_large_image">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="apple-touch-icon" href="/favicon.svg">
+    <script>
+      (function () {
+        try {
+          var explicit = localStorage.getItem('zeroThemeModeExplicit') === '1';
+          var saved = localStorage.getItem('zeroThemeMode');
+          var mode = (explicit && (saved === 'light' || saved === 'dark' || saved === 'system'))
+            ? saved
+            : (saved === 'dark' ? 'dark' : 'system');
+          var isDark = mode === 'dark' || (mode === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (isDark) {
+            document.documentElement.classList.add('niconico-theme');
+            document.documentElement.style.colorScheme = 'dark';
+            var tc = document.querySelector('meta[name="theme-color"]');
+            if (tc) tc.setAttribute('content', '#252525');
+          } else {
+            document.documentElement.style.colorScheme = 'light';
+          }
+        } catch (e) {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Plus+Jakarta+Sans:wght@500;700;800&display=swap" rel="stylesheet">

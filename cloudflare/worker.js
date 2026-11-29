@@ -110,7 +110,15 @@ async function fetchWithOriginFailover(origins, buildTargetUrl, request, startId
   return jsonResponse({ ok: false, success: false, error: lastErr?.message || '中継先エラー' }, 502);
 }
 
-// 生放送HLS (1.5〜2秒共有キャッシュ) & サムネBase64 (900秒共有キャッシュ)
+function buildCacheableHeaders(rawHeaders, extra = {}) {
+  const hdrs = decorateCorsHeaders(rawHeaders, extra);
+  hdrs.delete('pragma');
+  hdrs.delete('expires');
+  hdrs.delete('vary');
+  return hdrs;
+}
+
+// 生放送HLS (1.5〜2秒共有キャッシュ) & サムネAPI (最大24時間 caches.default エッジキャッシュ)
 async function proxyEdgeCached(request, origins, buildTargetUrl, ctx, seedKey = '', ttlSec = 2) {
   if (request.method.toUpperCase() !== 'GET') {
     return fetchWithOriginFailover(origins, buildTargetUrl, request, 0);
@@ -128,7 +136,7 @@ async function proxyEdgeCached(request, origins, buildTargetUrl, ctx, seedKey = 
       return new Response(cached.body, {
         status: cached.status,
         statusText: cached.statusText,
-        headers: decorateCorsHeaders(cached.headers, { 'X-Edge-Cache': 'HIT' }),
+        headers: buildCacheableHeaders(cached.headers, { 'X-Edge-Cache': 'HIT' }),
       });
     }
   } catch {}
@@ -158,12 +166,157 @@ async function proxyEdgeCached(request, origins, buildTargetUrl, ctx, seedKey = 
   const response = new Response(result.body, {
     status: result.status,
     statusText: result.statusText,
-    headers: decorateCorsHeaders(new Headers(result.headers), {
-      'Cache-Control': cacheSec > 0 ? `public, max-age=${Math.min(cacheSec, 60)}, s-maxage=${cacheSec}` : 'no-store',
+    headers: buildCacheableHeaders(new Headers(result.headers), {
+      'Cache-Control': cacheSec > 0 ? `public, max-age=${Math.min(cacheSec, 3600)}, s-maxage=${cacheSec}` : 'no-store',
       'X-Edge-Cache': 'MISS',
     }),
   });
   if (cacheSec > 0 && ctx?.waitUntil) {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
+  }
+  return response;
+}
+
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function isAllowedThumbUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host === '::1'
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function handleCachedThumbnailApi(request, url, origins, ctx) {
+  const targetThumbUrl = String(url.searchParams.get('url') || '').trim();
+  if (!targetThumbUrl || !isAllowedThumbUrl(targetThumbUrl)) {
+    return jsonResponse({ ok: false, success: false, error: '有効なサムネイルURLを指定してください' }, 400);
+  }
+
+  const canonicalUrl = `${url.origin}${url.pathname}?url=${encodeURIComponent(targetThumbUrl)}`;
+  const cacheKey = new Request(canonicalUrl, { method: 'GET' });
+  const cache = caches.default;
+
+  try {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return new Response(cached.body, {
+        status: cached.status,
+        statusText: cached.statusText,
+        headers: buildCacheableHeaders(cached.headers, { 'X-Edge-Cache': 'HIT' }),
+      });
+    }
+  } catch {}
+
+  const ttlSec = 86400; // 24時間 caches.default キャッシュ
+  const isBase64Route = url.pathname === '/api/thumb-base64' || url.pathname === '/api/nico-base64';
+  const flightKey = `thumb:${canonicalUrl}`;
+
+  if (!inFlightLiveFetches.has(flightKey)) {
+    const work = (async () => {
+      try {
+        // 1. まずバックエンドノード経由を試行（失敗時はエッジから直接フェッチへフォールバック）
+        const startIdx = hashPickIndex(targetThumbUrl, origins.length);
+        const upstream = await fetchWithOriginFailover(
+          origins,
+          (origin) => `${origin}${url.pathname}?url=${encodeURIComponent(targetThumbUrl)}`,
+          request,
+          startIdx
+        );
+        if (upstream.ok) {
+          const buf = await upstream.arrayBuffer();
+          return {
+            status: upstream.status,
+            statusText: upstream.statusText,
+            headers: Array.from(upstream.headers.entries()),
+            body: buf,
+          };
+        }
+
+        // 2. Workerエッジ直接フェッチフォールバック
+        const directRes = await fetch(targetThumbUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': 'https://www.nicovideo.jp/',
+          },
+          redirect: 'follow',
+        });
+        if (!directRes.ok) {
+          return {
+            status: directRes.status,
+            statusText: directRes.statusText,
+            headers: [['Content-Type', 'application/json; charset=utf-8']],
+            body: new TextEncoder().encode(JSON.stringify({ ok: false, success: false, error: 'サムネイル取得失敗' })).buffer,
+          };
+        }
+        const ct = (directRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+        if (!ct.startsWith('image/')) {
+          return {
+            status: 415,
+            statusText: 'Unsupported Media Type',
+            headers: [['Content-Type', 'application/json; charset=utf-8']],
+            body: new TextEncoder().encode(JSON.stringify({ ok: false, success: false, error: '画像以外のレスポンス' })).buffer,
+          };
+        }
+        const imgBuf = await directRes.arrayBuffer();
+        if (isBase64Route) {
+          const dataUrl = `data:${ct};base64,${arrayBufferToBase64(imgBuf)}`;
+          const payload = JSON.stringify({ ok: true, success: true, cached: false, edge: true, dataUrl });
+          return {
+            status: 200,
+            statusText: 'OK',
+            headers: [['Content-Type', 'application/json; charset=utf-8']],
+            body: new TextEncoder().encode(payload).buffer,
+          };
+        }
+        return {
+          status: 200,
+          statusText: 'OK',
+          headers: [['Content-Type', ct]],
+          body: imgBuf,
+        };
+      } finally {
+        setTimeout(() => inFlightLiveFetches.delete(flightKey), 150);
+      }
+    })();
+    inFlightLiveFetches.set(flightKey, work);
+  }
+
+  const result = await inFlightLiveFetches.get(flightKey);
+  const isSuccess = result.status >= 200 && result.status < 300;
+  const response = new Response(result.body, {
+    status: result.status,
+    statusText: result.statusText,
+    headers: buildCacheableHeaders(new Headers(result.headers), {
+      'Cache-Control': isSuccess ? `public, max-age=3600, s-maxage=${ttlSec}` : 'no-store',
+      'X-Edge-Cache': 'MISS',
+    }),
+  });
+  if (isSuccess && ctx?.waitUntil) {
     ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
   }
   return response;
@@ -215,16 +368,9 @@ export default {
       return jsonResponse({ ok: anyOk, results }, anyOk ? 200 : 502);
     }
 
-    // 3. Base64サムネ取得は15分(900秒)エッジキャッシュ
-    if (path === '/api/thumb-base64' || path === '/api/nico-base64') {
-      return proxyEdgeCached(
-        request,
-        origins,
-        (origin) => `${origin}${path}${url.search}`,
-        ctx,
-        url.searchParams.get('url') || path,
-        900
-      );
+    // 3. サムネイルAPI（caches.default で24時間エッジキャッシュ）
+    if (path === '/api/thumb' || path === '/api/thumb-base64' || path === '/api/nico-base64') {
+      return handleCachedThumbnailApi(request, url, origins, ctx);
     }
 
     // 4. 生放送 master.m3u8 (1.5秒〜2秒共有キャッシュ + 3台Renderハッシュ分散)

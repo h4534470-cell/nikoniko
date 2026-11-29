@@ -6,7 +6,7 @@ import { downloadNiconicoInBrowser } from './utils/nicoDownload';
 import { buildApiUrl, apiFetch, getAutoNodeDisplayInfo, rerollAutoNode, getLiveViewerId, getConfiguredVercelUrl, RENDER_SERVER_URLS, QUOTA_EXCEEDED_EVENT, QUOTA_EXCEEDED_MESSAGE, LIVE_CAPACITY_FULL_MESSAGE } from './utils/apiRoute';
 import { ThumbImg, resolveThumbnailDataUrl } from './components/ThumbImg';
 import { convertSearchQuery, toSearchHiragana, getLocalSearchSuggestions, getLocalKanjiCandidates, SearchConversionResult } from './utils/searchQuery';
-import { SubtitleCue, parseSubtitleFileText, buildAutoSubtitlesFromComments, buildFullscreenDanmakuCues, findActiveSubtitleText, createVttBlobUrl } from './utils/subtitles';
+import { buildFullscreenDanmakuCues } from './utils/subtitles';
 import {
   safeStorage,
   getPlayHistory,
@@ -64,6 +64,10 @@ export default function App() {
     series: Array<{ id: string; title: string; itemsCount: number; thumbnailUrl: string }>;
     selectedMylistName?: string;
     selectedMylistVideos?: Video[];
+    sourceMode?: 'user' | 'search';
+    page?: number;
+    hasMore?: boolean;
+    loadingMore?: boolean;
     loading: boolean;
     error?: string;
   } | null>(null);
@@ -75,9 +79,19 @@ export default function App() {
   const [homeTerm, setHomeTerm] = useState<string>('24h');
   const [rankingVideos, setRankingVideos] = useState<Video[]>([]);
   const [isLoadingRanking, setIsLoadingRanking] = useState<boolean>(false);
+  const [homeVisibleCount, setHomeVisibleCount] = useState<number>(30);
+  const [homeRankingPage, setHomeRankingPage] = useState<number>(1);
+  const [homeRankingHasMore, setHomeRankingHasMore] = useState<boolean>(false);
+  const [isLoadingMoreRanking, setIsLoadingMoreRanking] = useState<boolean>(false);
 
   // Player rich Niconico API state (related, content tree, nicopedia preview)
   const [liveRelatedVideos, setLiveRelatedVideos] = useState<Video[]>([]);
+  const [relatedPage, setRelatedPage] = useState<number>(1);
+  const [relatedHasMore, setRelatedHasMore] = useState<boolean>(false);
+  const [isLoadingMoreRelated, setIsLoadingMoreRelated] = useState<boolean>(false);
+  const [relatedVisibleCount, setRelatedVisibleCount] = useState<number>(18);
+  const relatedLoadMoreRef = useRef<HTMLDivElement | null>(null);
+  const activePlayVideoIdRef = useRef<string>('');
   const [videoTree, setVideoTree] = useState<{
     parentsTotal: number;
     childrenTotal: number;
@@ -133,6 +147,13 @@ export default function App() {
   const [searchTotalCount, setSearchTotalCount] = useState<number>(0);
   const [searchHasNext, setSearchHasNext] = useState<boolean>(false);
   const [searchSort, setSearchSort] = useState<string>('v');
+  const [isLoadingMoreSearch, setIsLoadingMoreSearch] = useState<boolean>(false);
+  const [searchLocalVisibleCount, setSearchLocalVisibleCount] = useState<number>(24);
+  const searchLoadMoreRef = useRef<HTMLDivElement | null>(null);
+  const channelLoadMoreRef = useRef<HTMLDivElement | null>(null);
+  const searchInFlightRef = useRef<boolean>(false);
+  const relatedInFlightRef = useRef<boolean>(false);
+  const channelInFlightRef = useRef<boolean>(false);
 
   // Player mode ('freemake' real-time yt-dlp/HLS stream, 'embed' official iframe, 'custom' cached MP4)
   const [playerMode, setPlayerMode] = useState<'freemake' | 'embed' | 'custom'>('freemake');
@@ -142,8 +163,22 @@ export default function App() {
   const [freemakeResolvedUrl, setFreemakeResolvedUrl] = useState<string | null>(null);
   const [isVideoLoading, setIsVideoLoading] = useState<boolean>(false);
   const [isVideoPlaying, setIsVideoPlaying] = useState<boolean>(false);
+  const [isVideoWaiting, setIsVideoWaiting] = useState<boolean>(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [playerNotification, setPlayerNotification] = useState<string | null>(null);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState<boolean>(false);
+  const isPseudoFullscreenRef = useRef<boolean>(false);
+  useEffect(() => {
+    isPseudoFullscreenRef.current = isPseudoFullscreen;
+  }, [isPseudoFullscreen]);
+  const [showFullscreenControls, setShowFullscreenControls] = useState<boolean>(true);
+  const [videoCurrentSec, setVideoCurrentSec] = useState<number>(0);
+  const [videoDurationSec, setVideoDurationSec] = useState<number>(0);
+  const [videoMutedState, setVideoMutedState] = useState<boolean>(false);
+  const isAppleTouchDevice = useMemo(() => {
+    if (typeof navigator === 'undefined') return false;
+    return /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }, []);
 
   // Real-time video progress & percentage state (できてるパーセンテージ)
   const [videoLoadingPercent, setVideoLoadingPercent] = useState<number>(0);
@@ -412,35 +447,43 @@ export default function App() {
       return false;
     }
   };
-  const [customSubtitles, setCustomSubtitles] = useState<SubtitleCue[] | null>(null);
-  const [fetchedSubtitles, setFetchedSubtitles] = useState<SubtitleCue[] | null>(null);
-  const [fetchedSubtitleLabel, setFetchedSubtitleLabel] = useState<string>('');
-  const [subtitleOffsetMs, setSubtitleOffsetMs] = useState<number>(0);
-  const [activeSubtitleText, setActiveSubtitleText] = useState<string>('');
   const [searchConversion, setSearchConversion] = useState<SearchConversionResult | null>(null);
   const [vercelUrlDraft, setVercelUrlDraft] = useState<string>(() => getSettings().vercelApiUrl || '');
-  const subtitleFileInputRef = useRef<HTMLInputElement>(null);
   const [autoNodeInfo, setAutoNodeInfo] = useState(() => getAutoNodeDisplayInfo());
   const [quotaBanner, setQuotaBanner] = useState<string | null>(null);
   const apiUrl = (path: string) => buildApiUrl(path, settings.apiRouteMethod);
   const apiCall = (path: string, init?: RequestInit) => apiFetch(path, init, settings.apiRouteMethod);
   const [apiRouteStatus, setApiRouteStatus] = useState<string>(() => {
     const initial = getSettings().apiRouteMethod;
-    if (initial === 'worker') return 'Cloudflare Worker (niconico-2.na8526130.workers.dev) を使用中';
-    if (initial === 'render') return 'Render #1 (nikoniko-4.onrender.com) を使用中';
-    if (initial === 'render2') return 'Render #2 (nikoniko-dass.onrender.com) を使用中';
-    if (initial === 'render3') return 'Render #3 (nikoniko-ju6x.onrender.com) を使用中';
-    if (initial === 'vercel') return `Vercel API (${getConfiguredVercelUrl() || '同一オリジン'}) を使用中`;
+    if (initial === 'worker') return 'Cloudflare Worker（東京エッジ中継）を使用中';
+    if (initial === 'render') return 'Render #1（常駐APIサーバー）を使用中';
+    if (initial === 'render2') return 'Render #2（分散APIサーバー）を使用中';
+    if (initial === 'render3') return 'Render #3（分散APIサーバー）を使用中';
+    if (initial === 'vercel') return 'Vercel サーバーAPI を使用中';
     if (initial === 'direct') return 'メインサーバー直通を使用中';
     return `自動選択（分散）: ${getAutoNodeDisplayInfo().label}`;
   });
   const [apiBenchmarks, setApiBenchmarks] = useState<Record<string, { loading: boolean; ms: number | null; ok: boolean | null }>>({});
   const [isMeasuringApis, setIsMeasuringApis] = useState<boolean>(false);
-  const [themeMode, setThemeMode] = useState<string>(() => safeStorage.getItem('zeroThemeMode') || 'light');
+  const [themeMode, setThemeMode] = useState<'system' | 'light' | 'dark'>(() => {
+    const explicit = safeStorage.getItem('zeroThemeModeExplicit') === '1';
+    const saved = safeStorage.getItem('zeroThemeMode');
+    if (explicit && (saved === 'system' || saved === 'light' || saved === 'dark')) {
+      return saved;
+    }
+    return saved === 'dark' ? 'dark' : 'system';
+  });
 
-  const subtitleEnabled = settings.subtitleEnabled !== false;
   const autoPlayEnabled = settings.autoPlay !== false;
   const searchConvertEnabled = settings.searchConvertEnabled !== false;
+  const danmakuSpeed = Math.min(20, Math.max(3, Number(settings.danmakuSpeed) || 8));
+  const danmakuDirection: 'rtl' | 'ltr' = settings.danmakuDirection === 'ltr' ? 'ltr' : 'rtl';
+  const isDanmakuPaused = playerMode !== 'embed' && (!isVideoPlaying || isVideoLoading || isVideoWaiting || Boolean(videoError));
+  const isDanmakuPausedRef = useRef<boolean>(isDanmakuPaused);
+  useEffect(() => {
+    isDanmakuPausedRef.current = isDanmakuPaused;
+  }, [isDanmakuPaused]);
+  const vodBurstVideoIdRef = useRef<string>('');
 
   const fetchSearchConvertWithFallback = async (
     q: string,
@@ -589,37 +632,33 @@ export default function App() {
     return list.slice(0, 20);
   }, [searchQuery, searchConvertEnabled, remoteConvertCandidates]);
 
-  const activeSubtitleInfo = useMemo<{ cues: SubtitleCue[]; sourceLabel: string }>(() => {
-    if (customSubtitles && customSubtitles.length > 0) {
-      return { cues: customSubtitles, sourceLabel: '読込字幕ファイル' };
-    }
-    if (fetchedSubtitles && fetchedSubtitles.length > 0) {
-      return { cues: fetchedSubtitles, sourceLabel: fetchedSubtitleLabel || '公式/自動字幕' };
-    }
-    if (!currentVideo || currentVideo.isLive) {
-      return { cues: [], sourceLabel: '' };
-    }
-    const built = buildAutoSubtitlesFromComments(danmakuPool);
-    return { cues: built.cues, sourceLabel: built.modeLabel };
-  }, [customSubtitles, fetchedSubtitles, fetchedSubtitleLabel, currentVideo?.id, currentVideo?.isLive, danmakuPool]);
-
-  const activeSubtitleCues = activeSubtitleInfo.cues;
-  const activeSubtitleSourceLabel = activeSubtitleInfo.sourceLabel;
-
-  const [subtitleVttUrl, setSubtitleVttUrl] = useState<string | null>(null);
   useEffect(() => {
-    if (!subtitleEnabled || activeSubtitleCues.length === 0) {
-      setSubtitleVttUrl(null);
+    if (!isPseudoFullscreen) {
+      document.body.classList.remove('pseudo-fullscreen-active');
       return;
     }
-    const url = createVttBlobUrl(activeSubtitleCues, subtitleOffsetMs);
-    setSubtitleVttUrl(url);
-    return () => {
-      try {
-        URL.revokeObjectURL(url);
-      } catch {}
+    if (currentView !== 'player' || radioMode) {
+      setIsPseudoFullscreen(false);
+      setFullscreenMode('none');
+      document.body.classList.remove('pseudo-fullscreen-active');
+      return;
+    }
+    document.body.classList.add('pseudo-fullscreen-active');
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsPseudoFullscreen(false);
+        setFullscreenMode('none');
+      }
     };
-  }, [subtitleEnabled, activeSubtitleCues, subtitleOffsetMs]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+      document.body.classList.remove('pseudo-fullscreen-active');
+    };
+  }, [isPseudoFullscreen, currentView, radioMode]);
 
   const [fullscreenMode, setFullscreenMode] = useState<'none' | 'container' | 'native-video'>('none');
   const fullscreenModeRef = useRef<'none' | 'container' | 'native-video'>('none');
@@ -663,6 +702,8 @@ export default function App() {
       ) {
         setFullscreenMode('native-video');
       } else if (fsEl && container && (fsEl === container || fsEl.contains(container))) {
+        setFullscreenMode('container');
+      } else if (isPseudoFullscreenRef.current) {
         setFullscreenMode('container');
       } else {
         setFullscreenMode('none');
@@ -713,7 +754,7 @@ export default function App() {
       playerMode !== 'embed' &&
       Boolean(currentVideo) &&
       Boolean(vid) &&
-      (nicoCommentsOn || (subtitleEnabled && activeSubtitleCues.length > 0));
+      nicoCommentsOn;
 
     if (!shouldInsertFullscreenTrack || !vid) {
       clearTrackCues(fullscreenCommentTrackRef.current);
@@ -749,26 +790,19 @@ export default function App() {
         cue.snapToLines = false;
         cue.line = lanePercent;
         if (isAppleNativeAv) {
-          // iOS/iPadOS AVPlayer で幅が狭まり縦1文字ずつ折り返されるバグを防ぐため幅94%中央配置にする
+          // iOS/iPadOS ネイティブAVPlayerフォールバック時も縦1文字折り返しを防止
           cue.size = 94;
           cue.align = 'center';
           cue.position = 50;
         } else {
-          // デスクトップは幅45%を保ったまま右半面から左端へ流す
           cue.size = 45;
           cue.align = 'start';
-          cue.position = 55;
+          cue.position = danmakuDirection === 'ltr' ? 2 : 55;
         }
       } catch {}
     };
 
     if (currentVideo?.isLive) {
-      if (!nicoCommentsOn) {
-        clearTrackCues(track);
-        injectedLiveFullscreenIdsRef.current.clear();
-        return;
-      }
-
       const nowSec = Number.isFinite(vid.currentTime) ? Math.max(0, vid.currentTime) : 0;
       try {
         if (track.cues) {
@@ -807,11 +841,10 @@ export default function App() {
         }
       }
     } else {
-      // VOD: ネイティブ全画面中のみレーン別弾幕コメントキュー（＋字幕ON時は下部字幕キュー）を挿入
       clearTrackCues(track);
       injectedLiveFullscreenIdsRef.current.clear();
 
-      if (nicoCommentsOn && danmakuPool.length > 0) {
+      if (danmakuPool.length > 0) {
         const danmakuCues = buildFullscreenDanmakuCues(danmakuPool, {
           videoDurationMs:
             Number.isFinite(vid.duration) && vid.duration > 0
@@ -829,24 +862,6 @@ export default function App() {
           } catch {}
         }
       }
-
-      if (subtitleEnabled && activeSubtitleCues.length > 0) {
-        for (const sub of activeSubtitleCues) {
-          const s = Math.max(0, (sub.startMs - subtitleOffsetMs) / 1000);
-          const e = Math.max(s + 0.5, (sub.endMs - subtitleOffsetMs) / 1000);
-          try {
-            const cue = new window.VTTCue(s, e, sub.text);
-            try {
-              cue.snapToLines = false;
-              cue.line = 88;
-              cue.size = 94;
-              cue.align = 'center';
-              cue.position = 50;
-            } catch {}
-            track.addCue(cue);
-          } catch {}
-        }
-      }
     }
 
     try {
@@ -861,20 +876,22 @@ export default function App() {
       track.mode = 'showing';
     } catch {}
 
-    // デスクトップ等の native <video> フルスクリーンでは VTTCue.position を右→左へ滑らかに移動させて弾幕感を再現
+    // デスクトップ等の native <video> フルスクリーンでは VTTCue.position を進行方向へ移動させて弾幕感を再現
     if (isAppleNativeAv || danmakuCueRefs.length === 0) {
       return;
     }
 
     const animTimer = window.setInterval(() => {
-      if (fullscreenModeRef.current !== 'native-video') return;
+      if (fullscreenModeRef.current !== 'native-video' || vid.paused) return;
       const cur = vid.currentTime;
       for (const rawCue of danmakuCueRefs) {
         const cue = rawCue as VTTCue;
         if (cur >= cue.startTime && cur <= cue.endTime) {
           const dur = Math.max(0.5, cue.endTime - cue.startTime);
           const progress = Math.min(1, Math.max(0, (cur - cue.startTime) / dur));
-          const nextPos = Math.round((55 - progress * 53) * 10) / 10;
+          const nextPos = danmakuDirection === 'ltr'
+            ? Math.round((2 + progress * 53) * 10) / 10
+            : Math.round((55 - progress * 53) * 10) / 10;
           try {
             cue.position = nextPos;
           } catch {}
@@ -894,9 +911,7 @@ export default function App() {
     nicoCommentsOn,
     danmakuPool,
     liveComments,
-    subtitleEnabled,
-    activeSubtitleCues,
-    subtitleOffsetMs
+    danmakuDirection
   ]);
 
   useEffect(() => {
@@ -986,6 +1001,27 @@ export default function App() {
     }
     return videoRef.current;
   };
+
+  const customControlsTimerRef = useRef<number | null>(null);
+  const clearCustomControlsTimer = () => {
+    if (customControlsTimerRef.current !== null) {
+      window.clearTimeout(customControlsTimerRef.current);
+      customControlsTimerRef.current = null;
+    }
+  };
+  const revealCustomControls = () => {
+    setShowFullscreenControls(true);
+    clearCustomControlsTimer();
+    const el = getActiveMediaEl();
+    if (el && !el.paused) {
+      customControlsTimerRef.current = window.setTimeout(() => {
+        setShowFullscreenControls(false);
+      }, 3200);
+    }
+  };
+  useEffect(() => {
+    return () => clearCustomControlsTimer();
+  }, []);
 
   // Sync Media Session metadata, artwork, position state & lock-screen/background controls
   useEffect(() => {
@@ -1406,12 +1442,36 @@ export default function App() {
   }, [playerMode, currentVideo?.id, currentView, freemakeQuality, radioMode]);
 
   useEffect(() => {
-    if (themeMode === 'dark') {
-      document.body.classList.add('niconico-theme');
-    } else {
-      document.body.classList.remove('niconico-theme');
-    }
+    const mq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+
+    const applyTheme = () => {
+      const isDark =
+        themeMode === 'dark' || (themeMode === 'system' && Boolean(mq?.matches));
+      document.documentElement.classList.toggle('niconico-theme', isDark);
+      document.body.classList.toggle('niconico-theme', isDark);
+      document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeMeta) {
+        themeMeta.setAttribute('content', isDark ? '#252525' : '#7a7a7a');
+      }
+    };
+
+    applyTheme();
     safeStorage.setItem('zeroThemeMode', themeMode);
+
+    if (themeMode !== 'system' || !mq) return;
+    const handleOsThemeChange = () => applyTheme();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handleOsThemeChange);
+      return () => mq.removeEventListener('change', handleOsThemeChange);
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(handleOsThemeChange);
+      return () => mq.removeListener(handleOsThemeChange);
+    }
   }, [themeMode]);
 
   const measureApiServers = async () => {
@@ -1483,23 +1543,64 @@ export default function App() {
     const activeTerm = termOverride || homeTerm;
     setHomeGenre(genre);
     if (termOverride) setHomeTerm(termOverride);
+    setHomeVisibleCount(30);
+    setHomeRankingPage(1);
     if (genre === 'classics') {
       setRankingVideos(INITIAL_VIDEOS);
+      setHomeRankingHasMore(false);
       return;
     }
     setIsLoadingRanking(true);
     try {
-      const res = await apiCall(`/api/nico/ranking?genre=${encodeURIComponent(genre)}&term=${encodeURIComponent(activeTerm)}`);
+      const res = await apiCall(`/api/nico/ranking?genre=${encodeURIComponent(genre)}&term=${encodeURIComponent(activeTerm)}&limit=60&page=1`);
       const data = await res.json();
       if (data.success && Array.isArray(data.items) && data.items.length > 0) {
         setRankingVideos(data.items);
+        setHomeRankingHasMore(Boolean(data.hasMore));
       } else {
         setRankingVideos(INITIAL_VIDEOS);
+        setHomeRankingHasMore(false);
       }
     } catch {
       setRankingVideos(INITIAL_VIDEOS);
+      setHomeRankingHasMore(false);
     } finally {
       setIsLoadingRanking(false);
+    }
+  };
+
+  const loadMoreHomeVideos = async () => {
+    const sourceList = homeGenre === 'classics' ? videos : (rankingVideos.length > 0 ? rankingVideos : videos);
+    const nextVisible = homeVisibleCount + 30;
+    setHomeVisibleCount(nextVisible);
+    if (homeGenre === 'classics' || !homeRankingHasMore || isLoadingMoreRanking || nextVisible <= rankingVideos.length) {
+      return;
+    }
+    setIsLoadingMoreRanking(true);
+    try {
+      const nextPage = homeRankingPage + 1;
+      const res = await apiCall(`/api/nico/ranking?genre=${encodeURIComponent(homeGenre)}&term=${encodeURIComponent(homeTerm)}&limit=60&page=${nextPage}`);
+      const data = await res.json();
+      if (data.success && Array.isArray(data.items) && data.items.length > 0) {
+        setRankingVideos((prev) => {
+          const seen = new Set(prev.map((v) => v.nicoId || v.id));
+          const unique = (data.items as Video[]).filter((v) => {
+            const key = v.nicoId || v.id;
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+          return [...prev, ...unique];
+        });
+        setHomeRankingPage(nextPage);
+        setHomeRankingHasMore(Boolean(data.hasMore));
+      } else {
+        setHomeRankingHasMore(false);
+      }
+    } catch {
+      // Keep current list on transient load-more error
+    } finally {
+      setIsLoadingMoreRanking(false);
     }
   };
 
@@ -1660,35 +1761,211 @@ export default function App() {
     }
   };
 
-  const openChannelProfile = async (info: { url: string; name: string; avatar?: string; userId?: string }) => {
+  const fetchChannelEndpointJson = async (path: string) => {
+    const preferSameOrigin =
+      settings.apiRouteMethod === 'auto' || settings.apiRouteMethod === 'direct';
+    if (preferSameOrigin) {
+      try {
+        const localRes = await fetch(path);
+        if (localRes.ok) {
+          const localData = await localRes.json();
+          if (localData && (localData.success || Array.isArray(localData.items) || Array.isArray(localData.videos))) {
+            return localData;
+          }
+        }
+      } catch {}
+      const routedRes = await apiCall(path);
+      return routedRes.json();
+    }
+    try {
+      const routedRes = await apiCall(path);
+      if (routedRes.ok) {
+        const routedData = await routedRes.json();
+        if (routedData && (routedData.success || Array.isArray(routedData.items) || Array.isArray(routedData.videos))) {
+          return routedData;
+        }
+      }
+    } catch {}
+    const fallbackRes = await fetch(path);
+    return fallbackRes.json();
+  };
+
+  const openChannelProfile = async (info: { url: string; name: string; avatar?: string; userId?: string; videoId?: string }) => {
     setChannelData(info);
     setChannelActiveTab('home');
     switchView('channel');
 
-    const userMatch = info.userId || (info.url || '').match(/\/user\/(\d+)/)?.[1];
-    if (!userMatch) {
-      setChannelProfile(null);
+    let userMatch = info.userId || (info.url || '').match(/\/user\/(\d+)/)?.[1] || '';
+
+    setChannelProfile({ videos: [], mylists: [], series: [], page: 1, hasMore: false, loadingMore: false, loading: true });
+
+    if (!userMatch && info.videoId && /^(sm|so|nm)\d+$/i.test(info.videoId)) {
+      try {
+        const vData = await fetchChannelEndpointJson(`/api/nico/video/${encodeURIComponent(info.videoId)}`);
+        if (vData?.success && vData.video) {
+          const resolvedUid = vData.video.userId || (vData.video.channel_url || '').match(/\/user\/(\d+)/)?.[1] || '';
+          if (resolvedUid) {
+            userMatch = resolvedUid;
+            setChannelData({
+              url: vData.video.channel_url || info.url,
+              name: vData.video.channel || info.name,
+              avatar: vData.video.channelAvatar || info.avatar,
+              userId: resolvedUid
+            });
+          }
+        }
+      } catch {}
+    }
+
+    if (userMatch) {
+      try {
+        const data = await fetchChannelEndpointJson(`/api/nico/user/${encodeURIComponent(userMatch)}?page=1&pageSize=60`);
+        if (data?.success && data.user) {
+          const list = Array.isArray(data.videos) ? data.videos : [];
+          const total = typeof data.totalVideos === 'number' ? data.totalVideos : list.length;
+          setChannelProfile({
+            user: data.user,
+            totalVideos: total,
+            videos: list,
+            mylists: data.mylists || [],
+            series: data.series || [],
+            sourceMode: 'user',
+            page: Number(data.page || 1),
+            hasMore: Boolean(data.hasMore) || list.length < total,
+            loadingMore: false,
+            loading: false
+          });
+          return;
+        }
+      } catch {}
+    }
+
+    // Fallback for official channels / accounts without numeric userId: search by channel name with pagination
+    const queryName = (info.name || '').trim();
+    if (!queryName) {
+      setChannelProfile({ videos: [], mylists: [], series: [], loading: false });
       return;
     }
 
-    setChannelProfile({ videos: [], mylists: [], series: [], loading: true });
     try {
-      const res = await apiCall(`/api/nico/user/${encodeURIComponent(userMatch)}`);
-      const data = await res.json();
-      if (data.success && data.user) {
-        setChannelProfile({
-          user: data.user,
-          totalVideos: data.totalVideos,
-          videos: data.videos || [],
-          mylists: data.mylists || [],
-          series: data.series || [],
-          loading: false
+      const sData = await fetchChannelEndpointJson(
+        `/api/nico/search?q=${encodeURIComponent(queryName)}&page=1&sort=v&limit=48`
+      );
+      const localMatches = videos.filter((v) => v.channel === queryName);
+      const apiItems: Video[] = Array.isArray(sData?.items) ? sData.items : [];
+      const seen = new Set<string>();
+      const merged: Video[] = [];
+      for (const item of [...localMatches, ...apiItems]) {
+        const key = item.nicoId || item.id;
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+      }
+      const total = Math.max(merged.length, Number(sData?.total || 0));
+      setChannelProfile({
+        totalVideos: total,
+        videos: merged,
+        mylists: [],
+        series: [],
+        sourceMode: 'search',
+        page: 1,
+        hasMore: Boolean(sData?.hasNext) || merged.length < total,
+        loadingMore: false,
+        loading: false
+      });
+    } catch {
+      const localMatches = videos.filter((v) => v.channel === queryName);
+      setChannelProfile({
+        totalVideos: localMatches.length,
+        videos: localMatches,
+        mylists: [],
+        series: [],
+        sourceMode: 'search',
+        page: 1,
+        hasMore: false,
+        loadingMore: false,
+        loading: false
+      });
+    }
+  };
+
+  const loadMoreChannelVideos = async () => {
+    if (!channelProfile || channelProfile.loadingMore || channelInFlightRef.current) return;
+    const canLoadMore = Boolean(
+      channelProfile.hasMore ||
+      (typeof channelProfile.totalVideos === 'number' && channelProfile.videos.length < channelProfile.totalVideos)
+    );
+    if (!canLoadMore) return;
+
+    const userMatch = channelProfile.user?.id || channelData?.userId || (channelData?.url || '').match(/\/user\/(\d+)/)?.[1];
+    const nextPage = (channelProfile.page || 1) + 1;
+    channelInFlightRef.current = true;
+    setChannelProfile((prev) => (prev ? { ...prev, loadingMore: true } : prev));
+
+    try {
+      if (channelProfile.sourceMode === 'search' || !userMatch) {
+        const queryName = (channelProfile.user?.nickname || channelData?.name || '').trim();
+        if (!queryName) {
+          setChannelProfile((prev) => (prev ? { ...prev, hasMore: false, loadingMore: false } : prev));
+          return;
+        }
+        const sData = await fetchChannelEndpointJson(
+          `/api/nico/search?q=${encodeURIComponent(queryName)}&page=${nextPage}&sort=v&limit=48`
+        );
+        const items: Video[] = Array.isArray(sData?.items) ? sData.items : [];
+        setChannelProfile((prev) => {
+          if (!prev) return prev;
+          const seen = new Set(prev.videos.map((v) => v.nicoId || v.id));
+          const appended = items.filter((v) => {
+            const key = v.nicoId || v.id;
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+          const nextVideos = [...prev.videos, ...appended];
+          const nextTotal = Math.max(nextVideos.length, Number(sData?.total || prev.totalVideos || 0));
+          return {
+            ...prev,
+            videos: nextVideos,
+            totalVideos: nextTotal,
+            page: nextPage,
+            hasMore: items.length > 0 && (Boolean(sData?.hasNext) || nextVideos.length < nextTotal),
+            loadingMore: false
+          };
+        });
+        return;
+      }
+
+      const data = await fetchChannelEndpointJson(`/api/nico/user/${encodeURIComponent(userMatch)}?page=${nextPage}&pageSize=60`);
+      if (data?.success && Array.isArray(data.videos)) {
+        const incoming = data.videos as Video[];
+        setChannelProfile((prev) => {
+          if (!prev) return prev;
+          const seen = new Set(prev.videos.map((v) => v.nicoId || v.id));
+          const appended = incoming.filter((v) => {
+            const key = v.nicoId || v.id;
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+          const nextVideos = [...prev.videos, ...appended];
+          const nextTotal = typeof data.totalVideos === 'number' ? data.totalVideos : prev.totalVideos;
+          return {
+            ...prev,
+            videos: nextVideos,
+            totalVideos: nextTotal,
+            page: nextPage,
+            hasMore: incoming.length > 0 && (Boolean(data.hasMore) || (typeof nextTotal === 'number' && nextVideos.length < nextTotal)),
+            loadingMore: false
+          };
         });
       } else {
-        setChannelProfile({ videos: [], mylists: [], series: [], loading: false, error: data.error });
+        setChannelProfile((prev) => (prev ? { ...prev, hasMore: false, loadingMore: false } : prev));
       }
     } catch {
-      setChannelProfile({ videos: [], mylists: [], series: [], loading: false, error: 'ユーザー情報を取得できませんでした' });
+      setChannelProfile((prev) => (prev ? { ...prev, loadingMore: false } : prev));
+    } finally {
+      channelInFlightRef.current = false;
     }
   };
 
@@ -1723,6 +2000,9 @@ export default function App() {
 
     setIsVideoLoading(targetMode === 'freemake');
     setIsVideoPlaying(false);
+    setIsVideoWaiting(false);
+    setVideoCurrentSec(0);
+    setVideoDurationSec(0);
     setVideoError(null);
     setVideoLoadingPercent(targetMode === 'freemake' ? 25 : 100);
     setVideoLoadingStage(targetMode === 'freemake' ? 'Freemake ストリームを準備中...' : '動画準備完了！');
@@ -1739,9 +2019,14 @@ export default function App() {
       userId: v.userId
     });
     setLiveRelatedVideos([]);
+    setRelatedPage(1);
+    setRelatedHasMore(false);
+    setIsLoadingMoreRelated(false);
+    setRelatedVisibleCount(18);
     setVideoTree(null);
 
     const targetNicoId = v.nicoId || v.id;
+    activePlayVideoIdRef.current = targetNicoId;
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -1753,11 +2038,7 @@ export default function App() {
 
     // Start with user-posted local danmaku only until authentic nvcomment loads
     setVodCommentFilter('');
-    setCustomSubtitles(null);
-    setFetchedSubtitles(null);
-    setFetchedSubtitleLabel('');
-    setSubtitleOffsetMs(0);
-    setActiveSubtitleText('');
+    vodBurstVideoIdRef.current = '';
     if (v.isLive) {
       setDanmakuPool([]);
       setVodCommentsLoading(false);
@@ -1789,10 +2070,10 @@ export default function App() {
         .catch(() => {});
 
       // 2. Fetch authentic nvcomment danmaku comments
-      apiCall(`/api/nico/comments/${encodeURIComponent(targetNicoId)}`)
-        .then((res) => res.json())
+      fetchChannelEndpointJson(`/api/nico/comments/${encodeURIComponent(targetNicoId)}`)
         .then((data) => {
-          if (data.success && Array.isArray(data.comments)) {
+          if (activePlayVideoIdRef.current !== targetNicoId) return;
+          if (data?.success && Array.isArray(data.comments)) {
             const apiComments: NicoComment[] = data.comments.map((c: any, idx: number) => ({
               id: `nico-live-${c.id}-${idx}`,
               text: c.text,
@@ -1814,15 +2095,26 @@ export default function App() {
           setVodCommentsLoading(false);
         });
 
-      // 3. Fetch real nvapi related recommendations
-      apiCall(`/api/nico/related/${encodeURIComponent(targetNicoId)}`)
-        .then((res) => res.json())
+      // 3. Fetch real nvapi related recommendations (paginated)
+      setRelatedHasMore(true);
+      fetchChannelEndpointJson(
+        `/api/nico/related/${encodeURIComponent(targetNicoId)}?page=1&limit=18&q=${encodeURIComponent(v.title || '')}`
+      )
         .then((data) => {
-          if (data.success && Array.isArray(data.items)) {
+          if (activePlayVideoIdRef.current !== targetNicoId) return;
+          if (data?.success && Array.isArray(data.items)) {
             setLiveRelatedVideos(data.items);
+            setRelatedPage(Number(data.page || 1));
+            setRelatedHasMore(Boolean(data.hasMore));
+          } else {
+            setRelatedHasMore(false);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (activePlayVideoIdRef.current === targetNicoId) {
+            setRelatedHasMore(false);
+          }
+        });
 
       // 4. Fetch content tree (親作品・子作品)
       apiCall(`/api/nico/tree/${encodeURIComponent(targetNicoId)}`)
@@ -1838,26 +2130,6 @@ export default function App() {
           }
         })
         .catch(() => {});
-    } else if (!v.isLive && v.url && /^https?:\/\//i.test(v.url)) {
-      // 外部動画URL（YouTube等）の場合は公式字幕/自動字幕を自動取得
-      const subUrl = `/api/subtitles?url=${encodeURIComponent(v.url)}`;
-      fetch(subUrl)
-        .then((res) => (res.ok ? res.json() : Promise.reject(new Error('HTTP'))))
-        .catch(() => apiCall(subUrl).then((r) => r.json()))
-        .then((data) => {
-          if (data?.ok && data?.vtt) {
-            const cues = parseSubtitleFileText(String(data.vtt));
-            if (cues.length > 0) {
-              setFetchedSubtitles(cues);
-              setFetchedSubtitleLabel(
-                data.source === 'official'
-                  ? `公式字幕 (${data.lang || 'ja'})`
-                  : `自動字幕 (${data.lang || 'ja'})`
-              );
-            }
-          }
-        })
-        .catch(() => {});
     }
 
     danmakuTimerRef.current.clear();
@@ -1868,47 +2140,28 @@ export default function App() {
     switchView('player');
   };
 
-  // Continuous Danmaku comment flow when watching VOD (normal & container fullscreen)
+  // Continuous Danmaku fallback flow ONLY for official iframe embed mode (freemake/custom syncs directly to video timeupdate)
   useEffect(() => {
     if (
+      playerMode !== 'embed' ||
       currentView !== 'player' ||
       !nicoCommentsOn ||
+      radioMode ||
       currentVideo?.isLive ||
-      danmakuPool.length === 0
+      danmakuPool.length === 0 ||
+      isDanmakuPaused
     ) {
       return;
     }
 
+    const step = Math.max(1, Math.floor(danmakuPool.length / 40));
     let idx = 0;
-    const count = Math.min(5, danmakuPool.length);
-    for (let i = 0; i < count; i++) {
-      setTimeout(() => {
-        const item = danmakuPool[i % danmakuPool.length];
-        const lane = (i * 2 + 1) % 8;
-        const activeItem: ActiveDanmakuItem = {
-          id: `${item.id}-${Date.now()}-${i}`,
-          text: item.text,
-          topPercent: 5 + lane * 11,
-          color: item.color || '#ffffff',
-          key: `flow-init-${item.id}-${Date.now()}-${i}`
-        };
-        setActiveDanmaku((prev) => [...prev, activeItem]);
-        setTimeout(() => {
-          setActiveDanmaku((prev) => prev.filter((d) => d.key !== activeItem.key));
-        }, 7800);
-      }, i * 350);
-    }
-    idx = count;
 
-    const timer = setInterval(() => {
-      if (!nicoCommentsOn || danmakuPool.length === 0) return;
-      if (playerMode !== 'embed') {
-        const el = getActiveMediaEl();
-        if (el && el.paused) return;
-      }
+    const timer = window.setInterval(() => {
+      if (isDanmakuPausedRef.current || !nicoCommentsOnRef.current || radioModeRef.current || danmakuPool.length === 0) return;
 
       const item = danmakuPool[idx % danmakuPool.length];
-      idx++;
+      idx += step;
       const lane = Math.floor(Math.random() * 8);
       const activeItem: ActiveDanmakuItem = {
         id: `${item.id}-${Date.now()}`,
@@ -1917,14 +2170,13 @@ export default function App() {
         color: item.color || '#ffffff',
         key: `flow-stream-${item.id}-${Date.now()}-${Math.random()}`
       };
-      setActiveDanmaku((prev) => [...prev, activeItem]);
-      setTimeout(() => {
-        setActiveDanmaku((prev) => prev.filter((d) => d.key !== activeItem.key));
-      }, 7800);
-    }, 1300);
+      setActiveDanmaku((prev) => [...prev.slice(-45), activeItem]);
+    }, 1500);
 
-    return () => clearInterval(timer);
-  }, [playerMode, currentView, nicoCommentsOn, danmakuPool, currentVideo?.id, currentVideo?.isLive]);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [playerMode, currentView, nicoCommentsOn, radioMode, danmakuPool, currentVideo?.id, currentVideo?.isLive, isDanmakuPaused]);
 
   // Real-time Niconico Live comment polling & Danmaku spawning
   useEffect(() => {
@@ -1963,11 +2215,11 @@ export default function App() {
           if (fresh.length > 0) {
             setLiveComments((prev) => [...prev, ...fresh].slice(-150));
 
-            if (nicoCommentsOnRef.current && !radioModeRef.current) {
+            if (nicoCommentsOnRef.current && !radioModeRef.current && !isDanmakuPausedRef.current) {
               const danmakuBatch = fresh.filter((c) => !c.isSystem).slice(-6);
               danmakuBatch.forEach((c, idx) => {
                 window.setTimeout(() => {
-                  if (cancelled || !nicoCommentsOnRef.current || radioModeRef.current) return;
+                  if (cancelled || !nicoCommentsOnRef.current || radioModeRef.current || isDanmakuPausedRef.current) return;
                   const lane = (idx + Math.floor(Math.random() * 8)) % 8;
                   const activeItem: ActiveDanmakuItem = {
                     id: c.id,
@@ -1976,10 +2228,7 @@ export default function App() {
                     color: c.color || '#ffffff',
                     key: `live-danmaku-${c.id}-${Date.now()}-${idx}`
                   };
-                  setActiveDanmaku((prev) => [...prev, activeItem]);
-                  window.setTimeout(() => {
-                    setActiveDanmaku((prev) => prev.filter((d) => d.key !== activeItem.key));
-                  }, 7800);
+                  setActiveDanmaku((prev) => [...prev.slice(-45), activeItem]);
                 }, firstFetch ? idx * 320 : idx * 240);
               });
             }
@@ -2053,6 +2302,8 @@ export default function App() {
       setSearchTotalCount(videos.length);
       setSearchHasNext(false);
       setSearchPage(0);
+      setSearchLocalVisibleCount(24);
+      setIsLoadingMoreSearch(false);
       switchView('search');
       return;
     }
@@ -2162,10 +2413,15 @@ export default function App() {
 
     // Live search via self-contained Search API (Niconico Snapshot v2)
     setIsSearchingOnline(true);
+    setIsLoadingMoreSearch(false);
     setOnlineSearchError(null);
+    if (page === 1) {
+      setSearchLocalVisibleCount(24);
+    }
     try {
-      const resp = await apiCall(`/api/nico/search?q=${encodeURIComponent(effectiveQuery)}&sort=${sortParam}&order=d&page=${page}`);
-      const result = await resp.json();
+      const result = await fetchChannelEndpointJson(
+        `/api/nico/search?q=${encodeURIComponent(effectiveQuery)}&sort=${sortParam}&order=d&page=${page}`
+      );
       if (result.success && Array.isArray(result.items) && result.items.length > 0) {
         setOnlineSearchResults(result.items);
         setSearchTotalCount(result.total || result.items.length);
@@ -2193,18 +2449,22 @@ export default function App() {
 
   const handleTimeUpdate = () => {
     const activeEl = getActiveMediaEl();
-    if (activeEl && activeEl.duration > 0) {
-      const cur = activeEl.currentTime;
-      const dur = activeEl.duration;
-      setVideoPlayPercent(Math.min(100, Math.round((cur / dur) * 100)));
-      if ('mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function' && Number.isFinite(dur)) {
-        try {
-          navigator.mediaSession.setPositionState({
-            duration: dur,
-            playbackRate: activeEl.playbackRate || 1,
-            position: Math.min(dur, Math.max(0, cur))
-          });
-        } catch {}
+    if (activeEl) {
+      const cur = Number.isFinite(activeEl.currentTime) ? activeEl.currentTime : 0;
+      const dur = Number.isFinite(activeEl.duration) && activeEl.duration > 0 ? activeEl.duration : 0;
+      setVideoCurrentSec(cur);
+      if (dur > 0) {
+        setVideoDurationSec(dur);
+        setVideoPlayPercent(Math.min(100, Math.round((cur / dur) * 100)));
+        if ('mediaSession' in navigator && typeof navigator.mediaSession.setPositionState === 'function') {
+          try {
+            navigator.mediaSession.setPositionState({
+              duration: dur,
+              playbackRate: activeEl.playbackRate || 1,
+              position: Math.min(dur, Math.max(0, cur))
+            });
+          } catch {}
+        }
       }
     }
 
@@ -2218,35 +2478,54 @@ export default function App() {
       setFullscreenMode('none');
     }
 
+    if (!nicoCommentsOn || radioMode || isDanmakuPausedRef.current) return;
+
     const timeMs = activeEl.currentTime * 1000;
-
-    // 字幕オーバーレイを現在再生時間へ高精度二分探索で同期
-    if (subtitleEnabled && !radioMode && activeSubtitleCues.length > 0) {
-      const nextSub = findActiveSubtitleText(activeSubtitleCues, timeMs, subtitleOffsetMs);
-      setActiveSubtitleText((prev) => (prev === nextSub ? prev : nextSub));
-    } else if (activeSubtitleText) {
-      setActiveSubtitleText('');
-    }
-
-    if (!nicoCommentsOn || radioMode) return;
-
+    const spawnedNow: ActiveDanmakuItem[] = [];
     danmakuPool.forEach((item) => {
       if (!danmakuTimerRef.current.has(item.id) && Math.abs(item.timeMs - timeMs) < 1600) {
         danmakuTimerRef.current.add(item.id);
         const lane = Math.floor(Math.random() * 8);
-        const activeItem: ActiveDanmakuItem = {
+        spawnedNow.push({
           id: item.id,
           text: item.text,
           topPercent: 4 + lane * 11.5,
           color: item.color || '#ffffff',
-          key: `${item.id}-${Date.now()}`
-        };
-        setActiveDanmaku((prev) => [...prev, activeItem]);
-        setTimeout(() => {
-          setActiveDanmaku((prev) => prev.filter((d) => d.key !== activeItem.key));
-        }, 7800);
+          key: `${item.id}-${Date.now()}-${spawnedNow.length}`
+        });
       }
     });
+    if (spawnedNow.length > 0) {
+      setActiveDanmaku((prev) => [...prev, ...spawnedNow].slice(-45));
+    }
+  };
+
+  const seekBySeconds = (deltaSec: number) => {
+    const activeEl = getActiveMediaEl();
+    if (!activeEl || playerMode === 'embed') {
+      showPlayerNotification('10秒スキップは通常/カスタム再生時に利用できます');
+      return;
+    }
+    try {
+      const cur = Number.isFinite(activeEl.currentTime) ? activeEl.currentTime : 0;
+      const dur = Number.isFinite(activeEl.duration) && activeEl.duration > 0 ? activeEl.duration : Infinity;
+      const next = Math.max(0, Math.min(dur, cur + deltaSec));
+      activeEl.currentTime = next;
+      setVideoCurrentSec(next);
+      danmakuTimerRef.current.clear();
+      if (isAppleTouchDevice || isPseudoFullscreenRef.current || fullscreenModeRef.current === 'container') {
+        revealCustomControls();
+      }
+    } catch {}
+  };
+
+  const formatMediaSec = (sec: number) => {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+    return `${m}:${String(rem).padStart(2, '0')}`;
   };
 
   const formatCommentTimeMs = (ms: number) => {
@@ -2298,7 +2577,7 @@ export default function App() {
     setDanmakuPool((prev) => [newItem, ...prev]);
     setVodCommentInput('');
 
-    if (nicoCommentsOn && !radioMode) {
+    if (nicoCommentsOn && !radioMode && !isDanmakuPausedRef.current) {
       const lane = Math.floor(Math.random() * 8);
       const activeItem: ActiveDanmakuItem = {
         id: newItem.id,
@@ -2307,10 +2586,7 @@ export default function App() {
         color: newItem.color || '#ffffff',
         key: `post-${newItem.id}-${Date.now()}`
       };
-      setActiveDanmaku((prev) => [...prev, activeItem]);
-      setTimeout(() => {
-        setActiveDanmaku((prev) => prev.filter((d) => d.key !== activeItem.key));
-      }, 7800);
+      setActiveDanmaku((prev) => [...prev.slice(-45), activeItem]);
     }
     showPlayerNotification('コメントを投稿しました');
   };
@@ -2643,6 +2919,12 @@ export default function App() {
   };
 
   const handleRequestFullscreen = () => {
+    if (isPseudoFullscreenRef.current) {
+      setIsPseudoFullscreen(false);
+      setFullscreenMode('none');
+      return;
+    }
+
     const fsEl =
       document.fullscreenElement ||
       (document as any).webkitFullscreenElement ||
@@ -2665,28 +2947,41 @@ export default function App() {
       return;
     }
 
+    const isIosOrMobile = isAppleTouchDevice || /Android/i.test(navigator.userAgent);
     const el = videoContainerRef.current as any;
     const canContainerFs = Boolean(document.fullscreenEnabled || (document as any).webkitFullscreenEnabled);
-    if (el && canContainerFs) {
-      if (el.requestFullscreen) {
-        Promise.resolve(el.requestFullscreen()).catch(() => {
-          if (vid && typeof vid.webkitEnterFullscreen === 'function') {
-            try { vid.webkitEnterFullscreen(); } catch {}
-          }
-        });
-        return;
-      }
-      if (el.webkitRequestFullscreen) {
-        try {
-          el.webkitRequestFullscreen();
-          return;
-        } catch {}
-      }
+
+    // iPhone/iPad/モバイルではネイティブAVPlayerへの切り替えを防ぎ、コンテナ疑似全画面＋弾幕＋専用操作バーを使う
+    if (isIosOrMobile || !el || !canContainerFs) {
+      setIsPseudoFullscreen(true);
+      setFullscreenMode('container');
+      revealCustomControls();
+      return;
     }
 
-    if (vid && typeof vid.webkitEnterFullscreen === 'function') {
-      try { vid.webkitEnterFullscreen(); } catch {}
+    if (el.requestFullscreen) {
+      Promise.resolve(el.requestFullscreen())
+        .then(() => {
+          revealCustomControls();
+        })
+        .catch(() => {
+          setIsPseudoFullscreen(true);
+          setFullscreenMode('container');
+          revealCustomControls();
+        });
+      return;
     }
+    if (el.webkitRequestFullscreen) {
+      try {
+        el.webkitRequestFullscreen();
+        revealCustomControls();
+        return;
+      } catch {}
+    }
+
+    setIsPseudoFullscreen(true);
+    setFullscreenMode('container');
+    revealCustomControls();
   };
 
   // Normalize search query for flexible matching
@@ -2726,10 +3021,262 @@ export default function App() {
       });
     });
   }, [videos, searchQuery, onlineSearchResults]);
-  const searchPageVideos = searchResults.slice(searchPage * 12, (searchPage + 1) * 12);
-  const relatedVideos = liveRelatedVideos.length > 0
+  const searchLocalVisibleVideos = searchResults.slice(0, searchLocalVisibleCount);
+  const searchDisplayedVideos = onlineSearchResults !== null ? onlineSearchResults : searchLocalVisibleVideos;
+  const searchHasMore =
+    onlineSearchResults !== null
+      ? searchHasNext && Boolean(searchQuery.trim())
+      : searchLocalVisibleCount < searchResults.length;
+
+  const allRelatedVideos = liveRelatedVideos.length > 0
     ? liveRelatedVideos.filter((v) => v.id !== currentVideo?.id)
-    : videos.filter((v) => v.id !== currentVideo?.id).slice(0, 10);
+    : videos.filter((v) => v.id !== currentVideo?.id);
+  const relatedVideos = allRelatedVideos.slice(0, relatedVisibleCount);
+  const hasMoreRelatedVideos = Boolean(
+    currentVideo &&
+    !currentVideo.isLive &&
+    (allRelatedVideos.length > relatedVisibleCount ||
+      (liveRelatedVideos.length > 0 &&
+        relatedHasMore &&
+        /^(sm|so|nm)\d+$/i.test(currentVideo.nicoId || currentVideo.id)))
+  );
+
+  const loadMoreSearchVideos = async () => {
+    if (isSearchingOnline || isLoadingMoreSearch || searchInFlightRef.current) return;
+    if (onlineSearchResults === null) {
+      if (searchLocalVisibleCount < searchResults.length) {
+        setSearchLocalVisibleCount((prev) => prev + 24);
+      }
+      return;
+    }
+    const q = searchQuery.trim();
+    if (!q || !searchHasNext) return;
+    const nextPage = searchApiPage + 1;
+    searchInFlightRef.current = true;
+    setIsLoadingMoreSearch(true);
+    try {
+      const result = await fetchChannelEndpointJson(
+        `/api/nico/search?q=${encodeURIComponent(q)}&sort=${searchSort}&order=d&page=${nextPage}`
+      );
+      if (result?.success && Array.isArray(result.items) && result.items.length > 0) {
+        const incoming: Video[] = result.items;
+        const existingKeys = new Set(onlineSearchResults.map((v) => v.nicoId || v.id));
+        const fresh = incoming.filter((v) => {
+          const key = v.nicoId || v.id;
+          if (!key || existingKeys.has(key)) return false;
+          existingKeys.add(key);
+          return true;
+        });
+        fresh.forEach((item: Video) => saveCustomVideo(item));
+        if (fresh.length > 0) {
+          setVideos((prev) => {
+            const seen = new Set(prev.map((p) => p.id));
+            const toAdd = fresh.filter((it) => !seen.has(it.id));
+            return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+          });
+          setOnlineSearchResults((prev) => {
+            const base = prev || [];
+            const seen = new Set(base.map((v) => v.nicoId || v.id));
+            const appended = fresh.filter((v) => {
+              const key = v.nicoId || v.id;
+              if (!key || seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            });
+            return appended.length > 0 ? [...base, ...appended] : base;
+          });
+        }
+        setSearchApiPage(nextPage);
+        if (typeof result.total === 'number' && result.total > 0) {
+          setSearchTotalCount(result.total);
+        }
+        setSearchHasNext(Boolean(result.hasNext));
+      } else {
+        setSearchHasNext(false);
+      }
+    } catch {
+      // Allow retry on next scroll/click
+    } finally {
+      searchInFlightRef.current = false;
+      setIsLoadingMoreSearch(false);
+    }
+  };
+
+  const loadMoreRelatedVideos = async () => {
+    if (!currentVideo || currentVideo.isLive || isLoadingMoreRelated || relatedInFlightRef.current) return;
+    if (allRelatedVideos.length > relatedVisibleCount) {
+      setRelatedVisibleCount((prev) => prev + 18);
+      return;
+    }
+    const targetNicoId = currentVideo.nicoId || currentVideo.id;
+    if (!/^(sm|so|nm)\d+$/i.test(targetNicoId) || !relatedHasMore) return;
+    const nextPage = relatedPage + 1;
+    relatedInFlightRef.current = true;
+    setIsLoadingMoreRelated(true);
+    try {
+      const firstTag = currentVideo.tags?.[0];
+      const firstTagText = typeof firstTag === 'string' ? firstTag : firstTag?.name;
+      const hintQ = firstTagText || currentVideo.title || '';
+      const data = await fetchChannelEndpointJson(
+        `/api/nico/related/${encodeURIComponent(targetNicoId)}?page=${nextPage}&limit=18&q=${encodeURIComponent(hintQ)}`
+      );
+      if (activePlayVideoIdRef.current !== targetNicoId) return;
+      if (data?.success && Array.isArray(data.items) && data.items.length > 0) {
+        const incoming: Video[] = data.items;
+        const seen = new Set(liveRelatedVideos.map((v) => v.nicoId || v.id));
+        seen.add(targetNicoId);
+        const appended = incoming.filter((v) => {
+          const key = v.nicoId || v.id;
+          if (!key || seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        if (appended.length > 0) {
+          setLiveRelatedVideos((prev) => {
+            const s = new Set(prev.map((v) => v.nicoId || v.id));
+            s.add(targetNicoId);
+            const unique = appended.filter((v) => {
+              const key = v.nicoId || v.id;
+              if (!key || s.has(key)) return false;
+              s.add(key);
+              return true;
+            });
+            return unique.length > 0 ? [...prev, ...unique] : prev;
+          });
+          setRelatedVisibleCount((prev) => prev + appended.length);
+        }
+        setRelatedPage(Number(data.page || nextPage));
+        setRelatedHasMore(Boolean(data.hasMore));
+      } else {
+        setRelatedHasMore(false);
+      }
+    } catch {
+      // Allow retry on next scroll/click
+    } finally {
+      relatedInFlightRef.current = false;
+      setIsLoadingMoreRelated(false);
+    }
+  };
+
+  const attachScrollAutoLoad = (el: HTMLElement, onTrigger: () => void) => {
+    let triggered = false;
+    const fire = () => {
+      if (triggered) return;
+      triggered = true;
+      onTrigger();
+    };
+    const checkPosition = () => {
+      if (triggered) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const viewportH = window.innerHeight || document.documentElement.clientHeight || 800;
+      if (rect.top <= viewportH + 520 && rect.bottom >= -200) {
+        fire();
+      }
+    };
+    const observer =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              if (entries.some((entry) => entry.isIntersecting)) {
+                observer?.disconnect();
+                fire();
+              }
+            },
+            { rootMargin: '520px 0px', threshold: 0 }
+          )
+        : null;
+    observer?.observe(el);
+    const mainEl = document.querySelector('.main-content');
+    window.addEventListener('scroll', checkPosition, { passive: true });
+    window.addEventListener('resize', checkPosition, { passive: true });
+    mainEl?.addEventListener('scroll', checkPosition, { passive: true });
+    const rafId = window.requestAnimationFrame(checkPosition);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener('scroll', checkPosition);
+      window.removeEventListener('resize', checkPosition);
+      mainEl?.removeEventListener('scroll', checkPosition);
+    };
+  };
+
+  useEffect(() => {
+    if (currentView !== 'search' || isSearchingOnline || isLoadingMoreSearch || !searchHasMore) return;
+    const el = searchLoadMoreRef.current;
+    if (!el) return;
+    return attachScrollAutoLoad(el, () => {
+      void loadMoreSearchVideos();
+    });
+  }, [
+    currentView,
+    isSearchingOnline,
+    isLoadingMoreSearch,
+    searchHasMore,
+    searchApiPage,
+    searchLocalVisibleCount,
+    onlineSearchResults?.length,
+    searchResults.length,
+    searchQuery,
+    searchSort
+  ]);
+
+  useEffect(() => {
+    if (
+      currentView !== 'player' ||
+      !currentVideo ||
+      currentVideo.isLive ||
+      isLoadingMoreRelated ||
+      !hasMoreRelatedVideos
+    ) {
+      return;
+    }
+    const el = relatedLoadMoreRef.current;
+    if (!el) return;
+    return attachScrollAutoLoad(el, () => {
+      void loadMoreRelatedVideos();
+    });
+  }, [
+    currentView,
+    currentVideo?.id,
+    isLoadingMoreRelated,
+    hasMoreRelatedVideos,
+    relatedPage,
+    relatedVisibleCount,
+    liveRelatedVideos.length
+  ]);
+
+  useEffect(() => {
+    if (
+      currentView !== 'channel' ||
+      channelActiveTab !== 'home' ||
+      !channelProfile ||
+      channelProfile.loading ||
+      channelProfile.loadingMore
+    ) {
+      return;
+    }
+    const canLoadMore = Boolean(
+      channelProfile.hasMore ||
+        (typeof channelProfile.totalVideos === 'number' &&
+          channelProfile.videos.length < channelProfile.totalVideos)
+    );
+    if (!canLoadMore) return;
+    const el = channelLoadMoreRef.current;
+    if (!el) return;
+    return attachScrollAutoLoad(el, () => {
+      void loadMoreChannelVideos();
+    });
+  }, [
+    currentView,
+    channelActiveTab,
+    channelProfile?.loading,
+    channelProfile?.loadingMore,
+    channelProfile?.hasMore,
+    channelProfile?.videos.length,
+    channelProfile?.totalVideos,
+    channelProfile?.page
+  ]);
 
   const handleMediaEnded = () => {
     danmakuTimerRef.current.clear();
@@ -3487,6 +4034,7 @@ export default function App() {
                         <ThumbImg
                           src={alert.providerAvatar || alert.thumbnail}
                           alt={alert.providerName}
+                          loading="lazy"
                           className="live-alert-chip-avatar"
                           thumbMethod={settings.thumbMethod}
                           apiRouteMethod={settings.apiRouteMethod}
@@ -3509,34 +4057,59 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                <div id="home-results" className="video-grid">
-                  {(homeGenre === 'classics' ? videos : (rankingVideos.length > 0 ? rankingVideos : videos)).map((video, idx) => (
-                    <div key={`${video.id}-${idx}`} className="video-card-grid" onClick={() => playVideo(video)}>
-                      <div className="video-card-thumb-wrap">
-                        <ThumbImg
-                          src={video.thumbnail}
-                          alt={video.title}
-                          loading="lazy"
-                          thumbMethod={settings.thumbMethod}
-                          apiRouteMethod={settings.apiRouteMethod}
-                        />
-                        <span className={`video-rank-tag ${idx < 3 ? 'top3' : ''}`}>
-                          #{idx + 1}
-                        </span>
-                        <span className="video-duration-tag">
-                          {video.duration}
-                        </span>
+                (() => {
+                  const homeSourceList = homeGenre === 'classics' ? videos : (rankingVideos.length > 0 ? rankingVideos : videos);
+                  const visibleHomeList = homeSourceList.slice(0, homeVisibleCount);
+                  const canLoadMoreHome = homeSourceList.length > homeVisibleCount || (homeGenre !== 'classics' && homeRankingHasMore);
+                  return (
+                    <>
+                      <div id="home-results" className="video-grid">
+                        {visibleHomeList.map((video, idx) => (
+                          <div key={`${video.id}-${idx}`} className="video-card-grid" onClick={() => playVideo(video)}>
+                            <div className="video-card-thumb-wrap">
+                              <ThumbImg
+                                src={video.thumbnail}
+                                alt={video.title}
+                                loading="lazy"
+                                thumbMethod={settings.thumbMethod}
+                                apiRouteMethod={settings.apiRouteMethod}
+                              />
+                              <span className={`video-rank-tag ${idx < 3 ? 'top3' : ''}`}>
+                                #{idx + 1}
+                              </span>
+                              <span className="video-duration-tag">
+                                {video.duration}
+                              </span>
+                            </div>
+                            <div className="video-card-body">
+                              <h3>{video.title}</h3>
+                              <p>
+                                {video.channel} · {video.views.toLocaleString()}回視聴
+                                {video.commentCount ? ` · コメ ${video.commentCount.toLocaleString()}` : ''}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                      <div className="video-card-body">
-                        <h3>{video.title}</h3>
-                        <p>
-                          {video.channel} · {video.views.toLocaleString()}回視聴
-                          {video.commentCount ? ` · コメ ${video.commentCount.toLocaleString()}` : ''}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                      {canLoadMoreHome && (
+                        <div style={{ display: 'flex', justifyContent: 'center', marginTop: '24px' }}>
+                          <button
+                            type="button"
+                            className="zero-secondary-btn"
+                            onClick={() => void loadMoreHomeVideos()}
+                            disabled={isLoadingMoreRanking}
+                            style={{ padding: '10px 28px', fontSize: '13.5px', fontWeight: 700 }}
+                          >
+                            <span className={`material-icons ${isLoadingMoreRanking ? 'spin-icon' : ''}`} style={{ fontSize: '18px' }}>
+                              {isLoadingMoreRanking ? 'sync' : 'expand_more'}
+                            </span>
+                            {isLoadingMoreRanking ? '読み込み中...' : 'さらに表示'}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()
               )}
             </div>
 
@@ -3657,107 +4230,81 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                <div id="search-results" className="video-grid">
-                  {(onlineSearchResults !== null ? onlineSearchResults : searchPageVideos).length === 0 ? (
-                    <div className="zero-surface-box" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '44px 20px' }}>
-                      <span className="material-icons" style={{ fontSize: '44px', color: 'var(--text-muted)', marginBottom: '10px' }}>search_off</span>
-                      <h3 style={{ margin: '0 0 8px 0', fontSize: '18px' }}>動画が見つかりませんでした</h3>
-                      <p style={{ margin: '0 0 16px 0', fontSize: '13.5px', color: 'var(--text-muted)' }}>
-                        「ボカロ」「初音ミク」「東方」「ゲーム」「アニメ」などのキーワードや、sm番号（例: sm9, sm1097445）でお試しください。
-                      </p>
-                      <button
-                        type="button"
-                        className="zero-primary-btn"
-                        onClick={() => handleSearch('')}
-                      >
-                        全動画一覧を見る
-                      </button>
-                    </div>
-                  ) : (
-                    (onlineSearchResults !== null ? onlineSearchResults : searchPageVideos).map((video: Video, idx: number) => (
-                      <div key={`${video.id}-${idx}`} className="video-card-grid" onClick={() => playVideo(video)}>
-                        <div className="video-card-thumb-wrap">
-                          <ThumbImg
-                            src={video.thumbnail}
-                            alt={video.title}
-                            loading="lazy"
-                            thumbMethod={settings.thumbMethod}
-                            apiRouteMethod={settings.apiRouteMethod}
-                          />
-                          <span className="video-duration-tag">
-                            {video.duration}
-                          </span>
-                        </div>
-                        <div className="video-card-body">
-                          <h3>{video.title}</h3>
-                          <p>
-                            {video.channel} · {video.views.toLocaleString()}回視聴
-                            {video.commentCount ? ` · コメ ${video.commentCount.toLocaleString()}` : ''}
-                          </p>
-                        </div>
+                <>
+                  <div id="search-results" className="video-grid">
+                    {searchDisplayedVideos.length === 0 ? (
+                      <div className="zero-surface-box" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '44px 20px' }}>
+                        <span className="material-icons" style={{ fontSize: '44px', color: 'var(--text-muted)', marginBottom: '10px' }}>search_off</span>
+                        <h3 style={{ margin: '0 0 8px 0', fontSize: '18px' }}>動画が見つかりませんでした</h3>
+                        <p style={{ margin: '0 0 16px 0', fontSize: '13.5px', color: 'var(--text-muted)' }}>
+                          「ボカロ」「初音ミク」「東方」「ゲーム」「アニメ」などのキーワードや、sm番号（例: sm9, sm1097445）でお試しください。
+                        </p>
+                        <button
+                          type="button"
+                          className="zero-primary-btn"
+                          onClick={() => handleSearch('')}
+                        >
+                          全動画一覧を見る
+                        </button>
                       </div>
-                    ))
-                  )}
-                </div>
-              )}
-
-              {/* Multi-page pagination */}
-              {onlineSearchResults !== null ? (
-                <div id="search-pagination" className="search-pagination">
-                  <button
-                    id="search-prev"
-                    type="button"
-                    disabled={searchApiPage <= 1 || isSearchingOnline}
-                    onClick={() => {
-                      handleSearch(searchQuery, searchApiPage - 1);
-                      window.scrollTo(0, 0);
-                    }}
-                  >
-                    前のページ
-                  </button>
-                  <span id="search-page-label" className="tabular-nums" style={{ fontWeight: 'bold' }}>
-                    {searchApiPage} ページ目 {searchTotalCount > 0 ? `(全 ${searchTotalCount.toLocaleString()} 件中)` : ''}
-                  </span>
-                  <button
-                    id="search-next"
-                    type="button"
-                    disabled={!searchHasNext || isSearchingOnline}
-                    onClick={() => {
-                      handleSearch(searchQuery, searchApiPage + 1);
-                      window.scrollTo(0, 0);
-                    }}
-                  >
-                    次のページ
-                  </button>
-                </div>
-              ) : (
-                searchResults.length > 12 && (
-                  <div id="search-pagination" className="search-pagination">
-                    <button
-                      id="search-prev"
-                      type="button"
-                      disabled={searchPage === 0}
-                      onClick={() => {
-                        setSearchPage((p) => Math.max(0, p - 1));
-                        window.scrollTo(0, 0);
-                      }}
-                    >
-                      前のページ
-                    </button>
-                    <span id="search-page-label" className="tabular-nums">{searchPage + 1} / {Math.ceil(searchResults.length / 12)} ページ</span>
-                    <button
-                      id="search-next"
-                      type="button"
-                      disabled={(searchPage + 1) * 12 >= searchResults.length}
-                      onClick={() => {
-                        setSearchPage((p) => p + 1);
-                        window.scrollTo(0, 0);
-                      }}
-                    >
-                      次のページ
-                    </button>
+                    ) : (
+                      searchDisplayedVideos.map((video: Video, idx: number) => (
+                        <div key={`${video.id}-${idx}`} className="video-card-grid" onClick={() => playVideo(video)}>
+                          <div className="video-card-thumb-wrap">
+                            <ThumbImg
+                              src={video.thumbnail}
+                              alt={video.title}
+                              loading="lazy"
+                              thumbMethod={settings.thumbMethod}
+                              apiRouteMethod={settings.apiRouteMethod}
+                            />
+                            <span className="video-duration-tag">
+                              {video.duration}
+                            </span>
+                          </div>
+                          <div className="video-card-body">
+                            <h3>{video.title}</h3>
+                            <p>
+                              {video.channel} · {video.views.toLocaleString()}回視聴
+                              {video.commentCount ? ` · コメ ${video.commentCount.toLocaleString()}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                      ))
+                    )}
                   </div>
-                )
+
+                  {searchDisplayedVideos.length > 0 && (
+                    <div
+                      ref={searchLoadMoreRef}
+                      id="search-pagination"
+                      style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', marginTop: '22px' }}
+                    >
+                      <span className="tabular-nums" style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                        表示中: {searchDisplayedVideos.length.toLocaleString()}件
+                        {onlineSearchResults !== null && searchTotalCount > searchDisplayedVideos.length
+                          ? ` / 全 ${searchTotalCount.toLocaleString()}件`
+                          : onlineSearchResults === null && searchResults.length > searchDisplayedVideos.length
+                            ? ` / 全 ${searchResults.length.toLocaleString()}件`
+                            : ''}
+                      </span>
+                      {(searchHasMore || isLoadingMoreSearch) && (
+                        <button
+                          type="button"
+                          className="zero-secondary-btn"
+                          onClick={() => void loadMoreSearchVideos()}
+                          disabled={isLoadingMoreSearch}
+                          style={{ padding: '10px 28px', fontSize: '13.5px', fontWeight: 700 }}
+                        >
+                          <span className={`material-icons ${isLoadingMoreSearch ? 'spin-icon' : ''}`} style={{ fontSize: '18px' }}>
+                            {isLoadingMoreSearch ? 'sync' : 'expand_more'}
+                          </span>
+                          {isLoadingMoreSearch ? '自動読み込み中...' : 'さらに表示'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
@@ -4004,7 +4551,9 @@ export default function App() {
                             Lv.{channelProfile.user.level} ・ フォロワー {channelProfile.user.followerCount.toLocaleString()}人 ・ フォロー {channelProfile.user.followeeCount.toLocaleString()}人 ・ 投稿動画 {(channelProfile.totalVideos ?? channelProfile.videos.length).toLocaleString()}本
                           </>
                         ) : (
-                          <>投稿動画 {videos.filter((v) => v.channel === channelData.name).length || 1}本</>
+                          <>
+                            投稿動画 {(channelProfile?.totalVideos ?? (channelProfile?.videos?.length || videos.filter((v) => v.channel === channelData.name).length || 1)).toLocaleString()}本
+                          </>
                         )}
                       </p>
                     </div>
@@ -4023,7 +4572,10 @@ export default function App() {
 
                   <div className="channel-tabs" role="tablist">
                     {[
-                      { key: 'home', label: '投稿動画' },
+                      {
+                        key: 'home',
+                        label: `投稿動画 (${(channelProfile?.totalVideos ?? (channelProfile?.videos?.length || videos.filter((v) => v.channel === channelData.name).length)).toLocaleString()})`
+                      },
                       { key: 'mylists', label: `マイリスト・シリーズ (${(channelProfile?.mylists?.length || 0) + (channelProfile?.series?.length || 0)})` },
                       { key: 'about', label: 'プロフィール' }
                     ].map((t) => (
@@ -4135,29 +4687,58 @@ export default function App() {
                         )}
                       </div>
                     ) : (
-                      <div id="channel-results" className="video-grid">
-                        {(channelProfile && channelProfile.videos.length > 0
-                          ? channelProfile.videos
-                          : videos.filter((v) => v.channel === channelData.name)
-                        ).map((video) => (
-                          <div key={video.id} className="video-card-grid" onClick={() => playVideo(video)}>
-                            <div className="video-card-thumb-wrap">
-                              <ThumbImg
-                                src={video.thumbnail}
-                                alt={video.title}
-                                loading="lazy"
-                                thumbMethod={settings.thumbMethod}
-                                apiRouteMethod={settings.apiRouteMethod}
-                              />
-                              <span className="video-duration-tag">{video.duration}</span>
+                      <>
+                        <div id="channel-results" className="video-grid">
+                          {(channelProfile && channelProfile.videos.length > 0
+                            ? channelProfile.videos
+                            : videos.filter((v) => v.channel === channelData.name)
+                          ).map((video) => (
+                            <div key={video.id} className="video-card-grid" onClick={() => playVideo(video)}>
+                              <div className="video-card-thumb-wrap">
+                                <ThumbImg
+                                  src={video.thumbnail}
+                                  alt={video.title}
+                                  loading="lazy"
+                                  thumbMethod={settings.thumbMethod}
+                                  apiRouteMethod={settings.apiRouteMethod}
+                                />
+                                <span className="video-duration-tag">{video.duration}</span>
+                              </div>
+                              <div className="video-card-body">
+                                <h3>{video.title}</h3>
+                                <p>{video.channel} · {video.views.toLocaleString()}回視聴</p>
+                              </div>
                             </div>
-                            <div className="video-card-body">
-                              <h3>{video.title}</h3>
-                              <p>{video.channel} · {video.views.toLocaleString()}回視聴</p>
-                            </div>
+                          ))}
+                        </div>
+                        {channelProfile && channelProfile.videos.length > 0 && (
+                          <div
+                            ref={channelLoadMoreRef}
+                            style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', marginTop: '22px' }}
+                          >
+                            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                              表示中: {channelProfile.videos.length.toLocaleString()}本
+                              {typeof channelProfile.totalVideos === 'number' && channelProfile.totalVideos >= channelProfile.videos.length
+                                ? ` / 全 ${channelProfile.totalVideos.toLocaleString()}本`
+                                : ''}
+                            </span>
+                            {(channelProfile.hasMore || (typeof channelProfile.totalVideos === 'number' && channelProfile.videos.length < channelProfile.totalVideos)) && (
+                              <button
+                                type="button"
+                                className="zero-secondary-btn"
+                                onClick={() => void loadMoreChannelVideos()}
+                                disabled={Boolean(channelProfile.loadingMore)}
+                                style={{ padding: '10px 28px', fontSize: '13.5px', fontWeight: 700 }}
+                              >
+                                <span className={`material-icons ${channelProfile.loadingMore ? 'spin-icon' : ''}`} style={{ fontSize: '18px' }}>
+                                  {channelProfile.loadingMore ? 'sync' : 'expand_more'}
+                                </span>
+                                {channelProfile.loadingMore ? '自動読み込み中...' : 'さらに表示'}
+                              </button>
+                            )}
                           </div>
-                        ))}
-                      </div>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -4466,6 +5047,7 @@ export default function App() {
                         <ThumbImg
                           src={seigaResult.thumbnailUrl}
                           alt={seigaResult.title}
+                          loading="lazy"
                           thumbMethod={settings.thumbMethod}
                           apiRouteMethod={settings.apiRouteMethod}
                           style={{ maxWidth: '240px', borderRadius: '8px', background: '#000' }}
@@ -4716,6 +5298,7 @@ export default function App() {
                         <ThumbImg
                           src={dlInspectedInfo.thumbnail}
                           alt={dlInspectedInfo.title}
+                          loading="lazy"
                           thumbMethod={settings.thumbMethod}
                           apiRouteMethod={settings.apiRouteMethod}
                           style={{ width: '200px', aspectRatio: '16 / 9', objectFit: 'cover', borderRadius: '8px', background: '#000' }}
@@ -4902,23 +5485,28 @@ export default function App() {
 
                 <section className="settings-section">
                   <h3 className="settings-section-title"><span className="material-icons">palette</span>表示テーマ</h3>
-                  <p className="settings-section-note">使いやすい画面の色を選びます。選択は次回も保存されます。</p>
+                  <p className="settings-section-note">標準では端末・iOSの外観モード（ライト／ダーク）に自動追従します。手動で固定することもできます。</p>
                   <div className="setting-group">
                     <label className="setting-label" htmlFor="themeMode">テーマ</label>
                     <select
                       id="themeMode"
                       value={themeMode}
-                      onChange={(e) => setThemeMode(e.target.value)}
+                      onChange={(e) => {
+                        const next = e.target.value as 'system' | 'light' | 'dark';
+                        safeStorage.setItem('zeroThemeModeExplicit', '1');
+                        setThemeMode(next);
+                      }}
                     >
-                      <option value="light">ZERO-ニコ動（ライト・標準）</option>
+                      <option value="system">端末・iOSの設定に合わせる（自動）</option>
+                      <option value="light">ZERO-ニコ動（ライト）</option>
                       <option value="dark">ダークモード</option>
                     </select>
                   </div>
                 </section>
 
                 <section className="settings-section">
-                  <h3 className="settings-section-title"><span className="material-icons">play_circle</span>動画再生・検索・字幕</h3>
-                  <p className="settings-section-note">自動再生、動画内字幕の挿入、検索キーワード自動変換を切り替えます。</p>
+                  <h3 className="settings-section-title"><span className="material-icons">play_circle</span>動画再生・検索・弾幕</h3>
+                  <p className="settings-section-note">自動再生、弾幕の方向と速度、検索キーワード自動変換を切り替えます。</p>
                   <div className="setting-group">
                     <label className="setting-label" htmlFor="nicoPlayMethod">再生方式</label>
                     <select
@@ -4951,19 +5539,38 @@ export default function App() {
                     </select>
                   </div>
                   <div className="setting-group">
-                    <label className="setting-label" htmlFor="subtitleMode">動画内字幕の挿入</label>
+                    <label className="setting-label" htmlFor="danmakuDirectionMode">弾幕の流れる方向</label>
                     <select
-                      id="subtitleMode"
-                      value={subtitleEnabled ? 'on' : 'off'}
+                      id="danmakuDirectionMode"
+                      value={danmakuDirection}
                       onChange={(e) => {
-                        const next = e.target.value === 'on';
-                        const updated = { ...settings, subtitleEnabled: next };
+                        const dir: 'rtl' | 'ltr' = e.target.value === 'ltr' ? 'ltr' : 'rtl';
+                        const updated = { ...settings, danmakuDirection: dir };
                         setSettings(updated);
                         saveSettings(updated);
                       }}
                     >
-                      <option value="on">ON (デフォルト・コメント/VTT/SRTを字幕表示)</option>
-                      <option value="off">OFF (字幕を非表示)</option>
+                      <option value="rtl">右 → 左（ニコニコ標準）</option>
+                      <option value="ltr">左 → 右</option>
+                    </select>
+                  </div>
+                  <div className="setting-group">
+                    <label className="setting-label" htmlFor="danmakuSpeedMode">弾幕の流れる速度</label>
+                    <select
+                      id="danmakuSpeedMode"
+                      value={String(danmakuSpeed)}
+                      onChange={(e) => {
+                        const speed = Number(e.target.value) || 8;
+                        const updated = { ...settings, danmakuSpeed: speed };
+                        setSettings(updated);
+                        saveSettings(updated);
+                      }}
+                    >
+                      <option value="4">超高速 (4秒で横断)</option>
+                      <option value="6">速め (6秒で横断)</option>
+                      <option value="8">標準 (8秒で横断)</option>
+                      <option value="11">少しゆっくり (11秒で横断)</option>
+                      <option value="14">ゆっくり (14秒で横断)</option>
                     </select>
                   </div>
                   <div className="setting-group">
@@ -5030,8 +5637,7 @@ export default function App() {
                         name: '自動選択（分散）',
                         badge: '推奨・標準',
                         recommended: true,
-                        urlLabel: `現在割り当て中: ${autoNodeInfo.label}`,
-                        desc: '初回アクセス時にWorker/Render/Vercelへ分散し、1つの無料枠枯渇と混雑を防ぎます。',
+                        desc: `現在割り当て中: ${autoNodeInfo.label} ／ 初回アクセス時にWorker/Render/Vercelへ分散し、1つの無料枠枯渇と混雑を防ぎます。`,
                         typical: '目安 0.1〜0.6秒'
                       },
                       {
@@ -5039,7 +5645,6 @@ export default function App() {
                         name: 'Cloudflare Worker（東京エッジ中継）',
                         badge: '推奨・1.5秒共有キャッシュ',
                         recommended: true,
-                        urlLabel: 'https://niconico-2.na8526130.workers.dev',
                         desc: '東京エッジ経由＋生放送HLS 1.5秒共有キャッシュ＋3台Render自動フェイルオーバー。',
                         typical: '目安 0.05〜0.50秒'
                       },
@@ -5048,7 +5653,6 @@ export default function App() {
                         name: 'Render #1（常駐APIサーバー）',
                         badge: '座席維持対応',
                         recommended: false,
-                        urlLabel: RENDER_SERVER_URLS[0],
                         desc: '1台目の常駐Renderノード。生放送WebSocketや動画ストリーム取得を担当します。',
                         typical: '稼働時 0.36〜1.2秒'
                       },
@@ -5057,7 +5661,6 @@ export default function App() {
                         name: 'Render #2（分散APIサーバー）',
                         badge: '追加ノード',
                         recommended: false,
-                        urlLabel: RENDER_SERVER_URLS[1],
                         desc: '2台目のRenderノード。アクセス集中時や1台目満員時の分散先として動作します。',
                         typical: '稼働時 0.36〜1.2秒'
                       },
@@ -5066,7 +5669,6 @@ export default function App() {
                         name: 'Render #3（分散APIサーバー）',
                         badge: '追加ノード',
                         recommended: false,
-                        urlLabel: RENDER_SERVER_URLS[2],
                         desc: '3台目のRenderノード。3台並列で生放送・検索・Base64サムネの負荷を分散します。',
                         typical: '稼働時 0.36〜1.2秒'
                       },
@@ -5075,8 +5677,7 @@ export default function App() {
                         name: 'Vercel サーバーAPI',
                         badge: 'Serverless',
                         recommended: false,
-                        urlLabel: getConfiguredVercelUrl() || '同一オリジン (/api/*) または下のURL欄で指定',
-                        desc: 'VercelのServerless Functions (/api/*) をサーバーAPIとして使用します。外部Vercel URLの指定も可能です。',
+                        desc: 'VercelのServerless FunctionsをサーバーAPIとして使用します。外部Vercel URLの指定も可能です。',
                         typical: '目安 0.15〜0.80秒'
                       },
                       {
@@ -5084,7 +5685,6 @@ export default function App() {
                         name: 'メインサーバー直通',
                         badge: 'シンプル',
                         recommended: false,
-                        urlLabel: '現在のサイト (/api/*)',
                         desc: '中継を挟まず現在のホストサーバーへ直接アクセスします。',
                         typical: '目安 0.1〜0.5秒'
                       }
@@ -5116,11 +5716,11 @@ export default function App() {
                             const updated = { ...settings, apiRouteMethod: srv.id };
                             setSettings(updated);
                             saveSettings(updated);
-                            if (srv.id === 'worker') setApiRouteStatus('Cloudflare Worker (niconico-2.na8526130.workers.dev) を使用中');
-                            else if (srv.id === 'render') setApiRouteStatus(`Render #1 (${RENDER_SERVER_URLS[0]}) を使用中`);
-                            else if (srv.id === 'render2') setApiRouteStatus(`Render #2 (${RENDER_SERVER_URLS[1]}) を使用中`);
-                            else if (srv.id === 'render3') setApiRouteStatus(`Render #3 (${RENDER_SERVER_URLS[2]}) を使用中`);
-                            else if (srv.id === 'vercel') setApiRouteStatus(`Vercel API (${getConfiguredVercelUrl() || '同一オリジン /api/*'}) を使用中`);
+                            if (srv.id === 'worker') setApiRouteStatus('Cloudflare Worker（東京エッジ中継）を使用中');
+                            else if (srv.id === 'render') setApiRouteStatus('Render #1（常駐APIサーバー）を使用中');
+                            else if (srv.id === 'render2') setApiRouteStatus('Render #2（分散APIサーバー）を使用中');
+                            else if (srv.id === 'render3') setApiRouteStatus('Render #3（分散APIサーバー）を使用中');
+                            else if (srv.id === 'vercel') setApiRouteStatus('Vercel サーバーAPI を使用中');
                             else if (srv.id === 'direct') setApiRouteStatus('メインサーバー直通を使用中');
                             else setApiRouteStatus(`自動選択（分散）: ${autoNodeInfo.label}`);
                           }}
@@ -5135,7 +5735,6 @@ export default function App() {
                                 <span className="api-route-badge recommended">選択中</span>
                               )}
                             </div>
-                            <div className="api-route-url">{srv.urlLabel}</div>
                             <div className="api-route-desc">{srv.desc}</div>
                           </div>
                           <div className="api-route-metrics">
@@ -5152,7 +5751,7 @@ export default function App() {
 
                   <div className="vercel-url-row">
                     <label className="setting-label" htmlFor="vercel-api-url-input" style={{ marginBottom: '4px' }}>
-                      外部 Vercel API URL（任意・VercelにデプロイしたURL）
+                      外部 Vercel API 設定（任意）
                     </label>
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                       <input
@@ -5160,7 +5759,7 @@ export default function App() {
                         type="url"
                         className="zero-input"
                         style={{ flex: '1 1 220px' }}
-                        placeholder="https://your-app.vercel.app"
+                        placeholder="外部サーバーのURLを入力（任意）"
                         value={vercelUrlDraft}
                         onChange={(e) => setVercelUrlDraft(e.target.value)}
                       />
@@ -5174,12 +5773,12 @@ export default function App() {
                           saveSettings(updated);
                           setAutoNodeInfo(getAutoNodeDisplayInfo());
                           if (settings.apiRouteMethod === 'vercel') {
-                            setApiRouteStatus(`Vercel API (${cleaned || '同一オリジン /api/*'}) を使用中`);
+                            setApiRouteStatus(cleaned ? 'Vercel サーバーAPI（カスタム設定）を使用中' : 'Vercel サーバーAPI を使用中');
                           }
                           void measureApiServers();
                         }}
                       >
-                        Vercel URLを保存
+                        設定を保存
                       </button>
                     </div>
                   </div>
@@ -5473,7 +6072,12 @@ export default function App() {
                     )}
 
                     {playerMode === 'embed' ? (
-                      <div style={{ position: 'relative', width: '100%', aspectRatio: '16 / 9', minHeight: '260px', maxHeight: '560px', background: '#000', borderRadius: '8px', overflow: 'hidden', boxShadow: '0 4px 20px rgba(0,0,0,0.5)' }}>
+                      <div
+                        className={`video-container ${isPseudoFullscreen ? 'pseudo-fullscreen' : ''}`}
+                        id="video-container-inner"
+                        ref={videoContainerRef}
+                        style={!isPseudoFullscreen ? { position: 'relative', width: '100%', aspectRatio: '16 / 9', minHeight: '260px', maxHeight: '560px', background: '#000', borderRadius: '8px', overflow: 'hidden', boxShadow: '0 4px 20px rgba(0,0,0,0.5)' } : undefined}
+                      >
                         <iframe
                           src={getEmbedUrl(currentVideo)}
                           style={{ width: '100%', height: '100%', border: 0 }}
@@ -5489,16 +6093,70 @@ export default function App() {
                               <div
                                 key={d.key}
                                 className="nico-flow-comment"
-                                style={{ top: `${d.topPercent}%`, color: d.color }}
+                                style={{
+                                  top: `${d.topPercent}%`,
+                                  color: d.color,
+                                  animationName: danmakuDirection === 'ltr' ? 'nico-flow-ltr' : 'nico-flow',
+                                  animationDuration: `${danmakuSpeed}s`
+                                }}
+                                onAnimationEnd={() => {
+                                  setActiveDanmaku((prev) => prev.filter((item) => item.key !== d.key));
+                                }}
                               >
                                 {d.text}
                               </div>
                             ))}
                           </div>
                         )}
+
+                        <div style={{ position: 'absolute', top: 'max(10px, env(safe-area-inset-top, 0px))', right: 'max(10px, env(safe-area-inset-right, 0px))', zIndex: 25, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRequestFullscreen();
+                            }}
+                            style={{
+                              background: 'rgba(0,0,0,0.55)',
+                              backdropFilter: 'blur(4px)',
+                              border: '1px solid rgba(255,255,255,0.18)',
+                              color: '#ffffff',
+                              borderRadius: '50%',
+                              width: '32px',
+                              height: '32px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'pointer',
+                              padding: 0,
+                              boxShadow: '0 2px 8px rgba(0,0,0,0.5)',
+                              transition: 'all 0.2s ease'
+                            }}
+                            title={(isPseudoFullscreen || fullscreenMode !== 'none') ? '全画面解除' : '全画面表示（弾幕コメント付き）'}
+                          >
+                            <span className="material-icons" style={{ fontSize: '18px' }}>
+                              {(isPseudoFullscreen || fullscreenMode !== 'none') ? 'fullscreen_exit' : 'fullscreen'}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     ) : (
-                      <div className="video-container" id="video-container-inner" ref={videoContainerRef}>
+                      <div
+                        className={`video-container ${isPseudoFullscreen ? 'pseudo-fullscreen' : ''}`}
+                        id="video-container-inner"
+                        ref={videoContainerRef}
+                        onClick={() => {
+                          if (isAppleTouchDevice || isPseudoFullscreen || fullscreenMode === 'container') {
+                            const el = getActiveMediaEl();
+                            if (showFullscreenControls && el && !el.paused) {
+                              clearCustomControlsTimer();
+                              setShowFullscreenControls(false);
+                            } else {
+                              revealCustomControls();
+                            }
+                          }
+                        }}
+                      >
                         {radioMode ? (
                           <div className="radio-mode-stage">
                             <div className="radio-mode-card-row">
@@ -5541,7 +6199,12 @@ export default function App() {
                                 userPausedRef.current = false;
                                 setNextAutoPlayState(null);
                                 setIsVideoPlaying(true);
-                                setIsVideoLoading(false);
+                                if (e.currentTarget.readyState >= 3) {
+                                  setIsVideoLoading(false);
+                                  setIsVideoWaiting(false);
+                                } else {
+                                  setIsVideoWaiting(true);
+                                }
                                 setIsAutoMutedFallback(e.currentTarget.muted);
                               }}
                               onPause={(e) => {
@@ -5549,7 +6212,12 @@ export default function App() {
                                   userPausedRef.current = true;
                                 }
                                 setIsVideoPlaying(false);
+                                setIsVideoWaiting(false);
                               }}
+                              onWaiting={() => setIsVideoWaiting(true)}
+                              onStalled={() => setIsVideoWaiting(true)}
+                              onSeeking={() => setIsVideoWaiting(true)}
+                              onSeeked={() => setIsVideoWaiting(false)}
                               onLoadedMetadata={(e) => {
                                 if (!autoPlayRef.current) {
                                   e.currentTarget.pause();
@@ -5558,6 +6226,9 @@ export default function App() {
                                 }
                                 setIsVideoLoading(false);
                                 setVideoLoadingPercent(100);
+                                if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                                  setVideoDurationSec(e.currentTarget.duration);
+                                }
                               }}
                               onLoadedData={(e) => {
                                 if (autoPlayRef.current && !userPausedRef.current && e.currentTarget.paused && !e.currentTarget.ended) {
@@ -5568,6 +6239,7 @@ export default function App() {
                                 setVideoLoadingPercent(100);
                                 setVideoLoadingStage('音声再生準備完了！');
                                 setIsVideoLoading(false);
+                                setIsVideoWaiting(false);
                                 if (autoPlayRef.current && !userPausedRef.current && e.currentTarget.paused && !e.currentTarget.ended) {
                                   void attemptAutoPlay(e.currentTarget);
                                 }
@@ -5576,15 +6248,18 @@ export default function App() {
                                 userPausedRef.current = false;
                                 setVideoLoadingPercent(100);
                                 setIsVideoLoading(false);
+                                setIsVideoWaiting(false);
                                 setIsVideoPlaying(true);
                                 setVideoError(null);
                                 setIsAutoMutedFallback(e.currentTarget.muted);
                               }}
                               onVolumeChange={(e) => {
                                 if (!e.currentTarget.muted) setIsAutoMutedFallback(false);
+                                setVideoMutedState(e.currentTarget.muted);
                               }}
                               onError={() => {
                                 setIsVideoLoading(false);
+                                setIsVideoWaiting(false);
                               }}
                               onTimeUpdate={handleTimeUpdate}
                               onEnded={handleMediaEnded}
@@ -5653,24 +6328,39 @@ export default function App() {
                             id="video-player"
                             ref={videoRef}
                             src={playerMode === 'custom' && currentVideo ? getStreamUrl(currentVideo) : undefined}
-                            controls
+                            controls={!isAppleTouchDevice && !isPseudoFullscreen && fullscreenMode !== 'container'}
                             autoPlay={autoPlayEnabled}
                             playsInline
                             preload="auto"
                             loop={playerLoop}
+                            onLoadStart={() => setIsVideoWaiting(true)}
                             onPlay={(e) => {
                               userPausedRef.current = false;
                               setNextAutoPlayState(null);
                               setIsVideoPlaying(true);
-                              setIsVideoLoading(false);
+                              if (e.currentTarget.readyState >= 3) {
+                                setIsVideoLoading(false);
+                                setIsVideoWaiting(false);
+                              } else {
+                                setIsVideoWaiting(true);
+                              }
                               setIsAutoMutedFallback(e.currentTarget.muted);
+                              setVideoMutedState(e.currentTarget.muted);
                             }}
                             onPause={(e) => {
                               if (!e.currentTarget.ended && !isVideoLoading) {
                                 userPausedRef.current = true;
                               }
                               setIsVideoPlaying(false);
+                              setIsVideoWaiting(false);
+                              if (isAppleTouchDevice || isPseudoFullscreenRef.current || fullscreenModeRef.current === 'container') {
+                                clearCustomControlsTimer();
+                                setShowFullscreenControls(true);
+                              }
                             }}
+                            onWaiting={() => setIsVideoWaiting(true)}
+                            onStalled={() => setIsVideoWaiting(true)}
+                            onSeeking={() => setIsVideoWaiting(true)}
                             onLoadedMetadata={(e) => {
                               if (!autoPlayRef.current) {
                                 e.currentTarget.pause();
@@ -5679,6 +6369,9 @@ export default function App() {
                               }
                               setIsVideoLoading(false);
                               setVideoLoadingPercent(100);
+                              if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                                setVideoDurationSec(e.currentTarget.duration);
+                              }
                             }}
                             onLoadedData={(e) => {
                               if (autoPlayRef.current && !userPausedRef.current && e.currentTarget.paused && !e.currentTarget.ended) {
@@ -5689,34 +6382,45 @@ export default function App() {
                               setVideoLoadingPercent(100);
                               setVideoLoadingStage('動画準備完了！');
                               setIsVideoLoading(false);
+                              setIsVideoWaiting(false);
+                              if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                                setVideoDurationSec(e.currentTarget.duration);
+                              }
                               if (autoPlayRef.current && !userPausedRef.current && e.currentTarget.paused && !e.currentTarget.ended) {
                                 void attemptAutoPlay(e.currentTarget);
                               }
                             }}
+                            onCanPlayThrough={() => setIsVideoWaiting(false)}
                             onPlaying={(e) => {
                               userPausedRef.current = false;
                               setVideoLoadingPercent(100);
                               setIsVideoLoading(false);
+                              setIsVideoWaiting(false);
                               setIsVideoPlaying(true);
                               setVideoError(null);
                               setIsAutoMutedFallback(e.currentTarget.muted);
+                              setVideoMutedState(e.currentTarget.muted);
+                              if (isAppleTouchDevice || isPseudoFullscreenRef.current || fullscreenModeRef.current === 'container') {
+                                revealCustomControls();
+                              }
                             }}
                             onVolumeChange={(e) => {
                               if (!e.currentTarget.muted) setIsAutoMutedFallback(false);
+                              setVideoMutedState(e.currentTarget.muted);
                             }}
                             onError={(e) => {
                               console.warn('HTML5 Video player error:', e);
                               setIsVideoLoading(false);
+                              setIsVideoWaiting(false);
                             }}
                             onTimeUpdate={handleTimeUpdate}
-                            onSeeked={() => danmakuTimerRef.current.clear()}
+                            onSeeked={() => {
+                              setIsVideoWaiting(false);
+                              danmakuTimerRef.current.clear();
+                            }}
                             onEnded={handleMediaEnded}
                             style={{ width: '100%', height: '100%', objectFit: 'contain', background: '#000' }}
-                          >
-                            {subtitleEnabled && subtitleVttUrl && fullscreenMode !== 'native-video' && (
-                              <track kind="subtitles" srcLang="ja" label="日本語字幕" src={subtitleVttUrl} />
-                            )}
-                          </video>
+                          />
                         )}
 
                         {/* One-tap unmute button when browser blocked unmuted autoplay */}
@@ -5834,12 +6538,18 @@ export default function App() {
                                 el.play().then(() => {
                                   setIsVideoPlaying(true);
                                   setIsAutoMutedFallback(false);
+                                  if (isAppleTouchDevice || isPseudoFullscreenRef.current || fullscreenModeRef.current === 'container') {
+                                    revealCustomControls();
+                                  }
                                 }).catch(() => {
                                   if (el && !radioMode) {
                                     el.muted = true;
                                     el.play().then(() => {
                                       setIsVideoPlaying(true);
                                       setIsAutoMutedFallback(true);
+                                      if (isAppleTouchDevice || isPseudoFullscreenRef.current || fullscreenModeRef.current === 'container') {
+                                        revealCustomControls();
+                                      }
                                     }).catch(() => {});
                                   }
                                 });
@@ -5854,12 +6564,18 @@ export default function App() {
                                 el.play().then(() => {
                                   setIsVideoPlaying(true);
                                   setIsAutoMutedFallback(false);
+                                  if (isAppleTouchDevice || isPseudoFullscreenRef.current || fullscreenModeRef.current === 'container') {
+                                    revealCustomControls();
+                                  }
                                 }).catch(() => {
                                   if (el && !radioMode) {
                                     el.muted = true;
                                     el.play().then(() => {
                                       setIsVideoPlaying(true);
                                       setIsAutoMutedFallback(true);
+                                      if (isAppleTouchDevice || isPseudoFullscreenRef.current || fullscreenModeRef.current === 'container') {
+                                        revealCustomControls();
+                                      }
                                     }).catch(() => {});
                                   }
                                 });
@@ -6086,14 +6802,23 @@ export default function App() {
                           </div>
                         )}
 
-                        {/* Danmaku layer (normal & container fullscreen) */}
+                        {/* Danmaku layer (normal, container fullscreen & iPhone/iPad pseudo-fullscreen) */}
                         {nicoCommentsOn && !radioMode && (
-                          <div id="nico-comment-layer" className="nico-comment-layer">
+                          <div id="nico-comment-layer" className={`nico-comment-layer ${isDanmakuPaused ? 'is-paused' : ''}`}>
                             {activeDanmaku.map((d) => (
                               <div
                                 key={d.key}
                                 className="nico-flow-comment"
-                                style={{ top: `${d.topPercent}%`, color: d.color }}
+                                style={{
+                                  top: `${d.topPercent}%`,
+                                  color: d.color,
+                                  animationName: danmakuDirection === 'ltr' ? 'nico-flow-ltr' : 'nico-flow',
+                                  animationDuration: `${danmakuSpeed}s`,
+                                  animationPlayState: isDanmakuPaused ? 'paused' : 'running'
+                                }}
+                                onAnimationEnd={() => {
+                                  setActiveDanmaku((prev) => prev.filter((item) => item.key !== d.key));
+                                }}
                               >
                                 {d.text}
                               </div>
@@ -6101,15 +6826,184 @@ export default function App() {
                           </div>
                         )}
 
-                        {/* Video Subtitle Overlay (bottom center) */}
-                        {subtitleEnabled && !radioMode && activeSubtitleText && (
-                          <div className="video-subtitle-overlay" aria-live="polite">
-                            {activeSubtitleText}
+                        {/* Dedicated Custom Control Bar for iPhone/iPad Touch, Container & Pseudo-Fullscreen */}
+                        {(isAppleTouchDevice || isPseudoFullscreen || fullscreenMode === 'container') && !radioMode && showFullscreenControls && !isVideoLoading && !videoError && (
+                          <div className="player-custom-controls" onClick={(e) => e.stopPropagation()}>
+                            {!currentVideo.isLive && (
+                              <div className="player-custom-seek-row">
+                                <span style={{ fontSize: '11.5px', fontVariantNumeric: 'tabular-nums', minWidth: '42px' }}>
+                                  {formatMediaSec(videoCurrentSec)}
+                                </span>
+                                <input
+                                  type="range"
+                                  className="player-custom-seek-slider"
+                                  min={0}
+                                  max={videoDurationSec > 0 ? Math.floor(videoDurationSec) : 100}
+                                  value={videoDurationSec > 0 ? Math.min(Math.floor(videoDurationSec), Math.floor(videoCurrentSec)) : 0}
+                                  onChange={(e) => {
+                                    const el = getActiveMediaEl();
+                                    const target = Number(e.target.value) || 0;
+                                    if (el) {
+                                      el.currentTime = target;
+                                      setVideoCurrentSec(target);
+                                      danmakuTimerRef.current.clear();
+                                      revealCustomControls();
+                                    }
+                                  }}
+                                />
+                                <span style={{ fontSize: '11.5px', fontVariantNumeric: 'tabular-nums', minWidth: '42px', textAlign: 'right' }}>
+                                  {formatMediaSec(videoDurationSec)}
+                                </span>
+                              </div>
+                            )}
+                            <div className="player-custom-btn-row">
+                              <div className="player-custom-btn-group">
+                                <button
+                                  type="button"
+                                  className="player-ctl-btn"
+                                  onClick={() => {
+                                    const el = getActiveMediaEl();
+                                    if (!el) return;
+                                    if (el.paused) {
+                                      userPausedRef.current = false;
+                                      el.play().then(() => revealCustomControls()).catch(() => {});
+                                    } else {
+                                      userPausedRef.current = true;
+                                      el.pause();
+                                      clearCustomControlsTimer();
+                                      setShowFullscreenControls(true);
+                                    }
+                                  }}
+                                >
+                                  <span className="material-icons" style={{ fontSize: '18px' }}>
+                                    {isVideoPlaying ? 'pause' : 'play_arrow'}
+                                  </span>
+                                  <span>{isVideoPlaying ? '一時停止' : '再生'}</span>
+                                </button>
+                                {!currentVideo.isLive && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="player-ctl-btn"
+                                      onClick={() => seekBySeconds(-10)}
+                                    >
+                                      <span className="material-icons" style={{ fontSize: '17px' }}>replay_10</span>
+                                      <span>10秒</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="player-ctl-btn"
+                                      onClick={() => seekBySeconds(10)}
+                                    >
+                                      <span className="material-icons" style={{ fontSize: '17px' }}>forward_10</span>
+                                      <span>10秒</span>
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                              <div className="player-custom-btn-group">
+                                <button
+                                  type="button"
+                                  className="player-ctl-btn"
+                                  onClick={() => {
+                                    const el = getActiveMediaEl();
+                                    if (!el) return;
+                                    el.muted = !el.muted;
+                                    setVideoMutedState(el.muted);
+                                    if (!el.muted && el.volume === 0) el.volume = 1;
+                                    if (!el.muted) setIsAutoMutedFallback(false);
+                                    revealCustomControls();
+                                  }}
+                                >
+                                  <span className="material-icons" style={{ fontSize: '17px' }}>
+                                    {videoMutedState ? 'volume_off' : 'volume_up'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`player-ctl-btn ${nicoCommentsOn ? 'active' : ''}`}
+                                  onClick={() => {
+                                    const next = !nicoCommentsOn;
+                                    setNicoCommentsOn(next);
+                                    safeStorage.setItem('nicoCommentDisplay', next ? 'on' : 'off');
+                                    revealCustomControls();
+                                  }}
+                                >
+                                  <span>弾幕: {nicoCommentsOn ? 'ON' : 'OFF'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="player-ctl-btn"
+                                  onClick={handleRequestFullscreen}
+                                >
+                                  <span className="material-icons" style={{ fontSize: '18px' }}>
+                                    {(isPseudoFullscreen || fullscreenMode !== 'none') ? 'fullscreen_exit' : 'fullscreen'}
+                                  </span>
+                                  <span>{(isPseudoFullscreen || fullscreenMode !== 'none') ? '戻す' : '全画面'}</span>
+                                </button>
+                              </div>
+                            </div>
                           </div>
                         )}
 
-                        {/* Fullscreen (Danmaku) & Gear Settings Buttons (Top-Right) */}
-                        <div style={{ position: 'absolute', top: '10px', right: '10px', zIndex: 20, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        {/* Quick Skip, Fullscreen (Danmaku) & Gear Settings Buttons (Top-Right) */}
+                        <div style={{ position: 'absolute', top: 'max(10px, env(safe-area-inset-top, 0px))', right: 'max(10px, env(safe-area-inset-right, 0px))', zIndex: 25, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          {!radioMode && !currentVideo.isLive && !isVideoLoading && !videoError && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  seekBySeconds(-10);
+                                }}
+                                style={{
+                                  background: 'rgba(0,0,0,0.55)',
+                                  backdropFilter: 'blur(4px)',
+                                  border: '1px solid rgba(255,255,255,0.18)',
+                                  color: '#ffffff',
+                                  borderRadius: '50%',
+                                  width: '32px',
+                                  height: '32px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  cursor: 'pointer',
+                                  padding: 0,
+                                  boxShadow: '0 2px 8px rgba(0,0,0,0.5)',
+                                  transition: 'all 0.2s ease'
+                                }}
+                                title="10秒戻る"
+                              >
+                                <span className="material-icons" style={{ fontSize: '18px' }}>replay_10</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  seekBySeconds(10);
+                                }}
+                                style={{
+                                  background: 'rgba(0,0,0,0.55)',
+                                  backdropFilter: 'blur(4px)',
+                                  border: '1px solid rgba(255,255,255,0.18)',
+                                  color: '#ffffff',
+                                  borderRadius: '50%',
+                                  width: '32px',
+                                  height: '32px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  cursor: 'pointer',
+                                  padding: 0,
+                                  boxShadow: '0 2px 8px rgba(0,0,0,0.5)',
+                                  transition: 'all 0.2s ease'
+                                }}
+                                title="10秒進む"
+                              >
+                                <span className="material-icons" style={{ fontSize: '18px' }}>forward_10</span>
+                              </button>
+                            </>
+                          )}
                           {!radioMode && (
                             <button
                               type="button"
@@ -6133,10 +7027,10 @@ export default function App() {
                                 boxShadow: '0 2px 8px rgba(0,0,0,0.5)',
                                 transition: 'all 0.2s ease'
                               }}
-                              title={fullscreenMode !== 'none' ? '全画面解除' : '全画面表示（弾幕コメント付き）'}
+                              title={(isPseudoFullscreen || fullscreenMode !== 'none') ? '全画面解除' : '全画面表示（弾幕コメント付き）'}
                             >
                               <span className="material-icons" style={{ fontSize: '18px' }}>
-                                {fullscreenMode !== 'none' ? 'fullscreen_exit' : 'fullscreen'}
+                                {(isPseudoFullscreen || fullscreenMode !== 'none') ? 'fullscreen_exit' : 'fullscreen'}
                               </span>
                             </button>
                           )}
@@ -6181,7 +7075,7 @@ export default function App() {
                               backdropFilter: 'blur(10px)',
                               borderRadius: '10px',
                               padding: '12px 14px',
-                              minWidth: '180px',
+                              minWidth: '205px',
                               zIndex: 25,
                               boxShadow: '0 8px 24px rgba(0,0,0,0.7)',
                               border: '1px solid rgba(255,255,255,0.18)',
@@ -6200,8 +7094,15 @@ export default function App() {
                             </div>
                             <div className="overlay-row">
                               <label style={{ fontSize: '12px', color: '#ccc' }}>画質:</label>
-                              <select id="player-quality-select" className="overlay-select">
-                                <option value="">自動 (最適画質)</option>
+                              <select
+                                id="player-quality-select"
+                                className="overlay-select"
+                                value={freemakeQuality}
+                                onChange={(e) => {
+                                  const q = e.target.value || '720';
+                                  setFreemakeQuality(q);
+                                }}
+                              >
                                 <option value="1080">1080p</option>
                                 <option value="720">720p</option>
                                 <option value="480">480p</option>
@@ -6212,56 +7113,34 @@ export default function App() {
                               type="button"
                               className="overlay-btn"
                               onClick={() => {
-                                const next = !subtitleEnabled;
-                                const updated = { ...settings, subtitleEnabled: next };
+                                const nextDir: 'rtl' | 'ltr' = danmakuDirection === 'rtl' ? 'ltr' : 'rtl';
+                                const updated = { ...settings, danmakuDirection: nextDir };
                                 setSettings(updated);
                                 saveSettings(updated);
-                                showPlayerNotification(next ? '動画字幕をONにしました' : '動画字幕をOFFにしました');
+                                showPlayerNotification(`弾幕の方向を「${nextDir === 'rtl' ? '右→左' : '左→右'}」に変更しました`);
                               }}
                             >
-                              字幕: {subtitleEnabled ? 'ON' : 'OFF'}
+                              弾幕方向: {danmakuDirection === 'rtl' ? '右 → 左' : '左 → 右'}
                             </button>
-                            <button
-                              type="button"
-                              className="overlay-btn"
-                              onClick={() => subtitleFileInputRef.current?.click()}
-                            >
-                              字幕読込 (.vtt/.srt/.ass)
-                            </button>
-                            {subtitleEnabled && activeSubtitleCues.length > 0 && (
-                              <div style={{ padding: '4px 0', borderTop: '1px solid rgba(255,255,255,0.12)', marginTop: '4px' }}>
-                                <div style={{ fontSize: '10.5px', color: '#94a3b8', marginBottom: '4px' }}>
-                                  {activeSubtitleSourceLabel} ({activeSubtitleCues.length}行)
-                                </div>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                  <button
-                                    type="button"
-                                    className="overlay-btn"
-                                    style={{ flex: 1, padding: '4px 6px', fontSize: '11px' }}
-                                    onClick={() => setSubtitleOffsetMs((p) => Math.max(-5000, p - 500))}
-                                  >
-                                    -0.5秒
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="overlay-btn"
-                                    style={{ flex: 1, padding: '4px 6px', fontSize: '11px' }}
-                                    onClick={() => setSubtitleOffsetMs(0)}
-                                    title="タイミングリセット"
-                                  >
-                                    {subtitleOffsetMs === 0 ? '同期0s' : `${subtitleOffsetMs > 0 ? '+' : ''}${(subtitleOffsetMs / 1000).toFixed(1)}s`}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="overlay-btn"
-                                    style={{ flex: 1, padding: '4px 6px', fontSize: '11px' }}
-                                    onClick={() => setSubtitleOffsetMs((p) => Math.min(5000, p + 500))}
-                                  >
-                                    +0.5秒
-                                  </button>
-                                </div>
-                              </div>
-                            )}
+                            <div className="overlay-row">
+                              <label style={{ fontSize: '12px', color: '#ccc' }}>弾幕速度:</label>
+                              <select
+                                className="overlay-select"
+                                value={String(danmakuSpeed)}
+                                onChange={(e) => {
+                                  const speed = Number(e.target.value) || 8;
+                                  const updated = { ...settings, danmakuSpeed: speed };
+                                  setSettings(updated);
+                                  saveSettings(updated);
+                                }}
+                              >
+                                <option value="4">超高速 (4秒)</option>
+                                <option value="6">速め (6秒)</option>
+                                <option value="8">標準 (8秒)</option>
+                                <option value="11">少しゆっくり (11秒)</option>
+                                <option value="14">ゆっくり (14秒)</option>
+                              </select>
+                            </div>
                             <button
                               type="button"
                               className="overlay-btn"
@@ -6307,7 +7186,7 @@ export default function App() {
                               PiP
                             </button>
                             <button className="overlay-btn" onClick={handleRequestFullscreen}>
-                              {fullscreenMode !== 'none' ? '全画面解除' : '全画面表示'}
+                              {(isPseudoFullscreen || fullscreenMode !== 'none') ? '全画面解除' : '全画面表示'}
                             </button>
                           </div>
                         )}
@@ -6333,7 +7212,8 @@ export default function App() {
                             url: currentVideo.channel_url || '',
                             name: currentVideo.channel,
                             avatar: currentVideo.channelAvatar,
-                            userId: currentVideo.userId
+                            userId: currentVideo.userId,
+                            videoId: currentVideo.nicoId || currentVideo.id
                           });
                         }}
                       >
@@ -6373,78 +7253,29 @@ export default function App() {
                           コメント: {nicoCommentsOn ? 'ON' : 'OFF'}
                         </button>
 
-                        <button
-                          className="action-btn"
-                          id="subtitle-toggle-main"
-                          type="button"
-                          onClick={() => {
-                            const next = !subtitleEnabled;
-                            const updated = { ...settings, subtitleEnabled: next };
-                            setSettings(updated);
-                            saveSettings(updated);
-                            showPlayerNotification(next ? '動画字幕をONにしました' : '動画字幕をOFFにしました');
-                          }}
-                          style={{
-                            color: subtitleEnabled ? 'var(--accent-strong)' : 'var(--text-main)',
-                            borderColor: subtitleEnabled ? 'var(--accent)' : undefined,
-                            background: subtitleEnabled ? 'var(--accent-soft)' : undefined
-                          }}
-                        >
-                          <span className="material-icons" style={{ fontSize: '17px' }}>subtitles</span>
-                          字幕: {subtitleEnabled ? 'ON' : 'OFF'}
-                        </button>
-
-                        <input
-                          ref={subtitleFileInputRef}
-                          type="file"
-                          accept=".vtt,.srt,.ass,.ssa,text/vtt,application/x-subrip"
-                          style={{ display: 'none' }}
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = '';
-                            if (!file) return;
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              const cues = parseSubtitleFileText(String(reader.result || ''));
-                              if (cues.length === 0) {
-                                showPlayerNotification('有効なVTT/SRT字幕を読み込めませんでした');
-                                return;
-                              }
-                              setCustomSubtitles(cues);
-                              if (!subtitleEnabled) {
-                                const updated = { ...settings, subtitleEnabled: true };
-                                setSettings(updated);
-                                saveSettings(updated);
-                              }
-                              showPlayerNotification(`字幕ファイルを読み込みました (${cues.length}件)`);
-                            };
-                            reader.readAsText(file, 'utf-8');
-                          }}
-                        />
-
-                        <button
-                          className="action-btn"
-                          id="subtitle-upload-btn"
-                          type="button"
-                          onClick={() => subtitleFileInputRef.current?.click()}
-                          title=".vtt または .srt 字幕ファイルを読み込む"
-                        >
-                          <span className="material-icons" style={{ fontSize: '17px' }}>upload_file</span>
-                          {customSubtitles ? `字幕(${customSubtitles.length})` : '字幕読込'}
-                        </button>
-
-                        {customSubtitles && (
-                          <button
-                            className="action-btn"
-                            type="button"
-                            onClick={() => {
-                              setCustomSubtitles(null);
-                              showPlayerNotification('カスタム字幕を解除しました（自動字幕に戻ります）');
-                            }}
-                            title="読み込んだ字幕ファイルを解除"
-                          >
-                            字幕解除
-                          </button>
+                        {playerMode !== 'embed' && !currentVideo.isLive && (
+                          <>
+                            <button
+                              className="action-btn"
+                              id="skip-back-10-btn"
+                              type="button"
+                              onClick={() => seekBySeconds(-10)}
+                              title="10秒戻る"
+                            >
+                              <span className="material-icons" style={{ fontSize: '18px' }}>replay_10</span>
+                              10秒戻る
+                            </button>
+                            <button
+                              className="action-btn"
+                              id="skip-fwd-10-btn"
+                              type="button"
+                              onClick={() => seekBySeconds(10)}
+                              title="10秒進む"
+                            >
+                              <span className="material-icons" style={{ fontSize: '18px' }}>forward_10</span>
+                              10秒進む
+                            </button>
+                          </>
                         )}
 
                         <button
@@ -6838,6 +7669,25 @@ export default function App() {
                             </div>
                           ))}
                         </div>
+                        {(hasMoreRelatedVideos || isLoadingMoreRelated) && (
+                          <div
+                            ref={relatedLoadMoreRef}
+                            style={{ display: 'flex', justifyContent: 'center', marginTop: '14px' }}
+                          >
+                            <button
+                              type="button"
+                              className="zero-secondary-btn"
+                              onClick={() => void loadMoreRelatedVideos()}
+                              disabled={isLoadingMoreRelated}
+                              style={{ padding: '8px 20px', fontSize: '12.5px', fontWeight: 700, width: '100%', justifyContent: 'center' }}
+                            >
+                              <span className={`material-icons ${isLoadingMoreRelated ? 'spin-icon' : ''}`} style={{ fontSize: '16px' }}>
+                                {isLoadingMoreRelated ? 'sync' : 'expand_more'}
+                              </span>
+                              {isLoadingMoreRelated ? '関連動画を自動読み込み中...' : '関連動画をさらに表示'}
+                            </button>
+                          </div>
+                        )}
                       </>
                     )}
                   </div>

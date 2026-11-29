@@ -46,6 +46,8 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
               <img
                 src={sampleVideo.channelAvatar}
                 alt={channelName}
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />

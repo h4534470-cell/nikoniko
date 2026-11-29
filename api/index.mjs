@@ -203,62 +203,84 @@ function createApiApp() {
     });
   });
   const thumbBase64Cache = /* @__PURE__ */ new Map();
+  const fetchAndCacheThumb = async (rawUrl) => {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw Object.assign(new Error("Invalid URL"), { status: 400 });
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw Object.assign(new Error("\u6709\u52B9\u306A\u753B\u50CFURL\u3092\u6307\u5B9A\u3057\u3066\u304F\u3060\u3055\u3044"), { status: 400 });
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) || host === "::1") {
+      throw Object.assign(new Error("Forbidden host"), { status: 403 });
+    }
+    const now = Date.now();
+    const cached = thumbBase64Cache.get(rawUrl);
+    if (cached && cached.expiresAt > now) {
+      return { dataUrl: cached.dataUrl, contentType: cached.contentType, buf: cached.buf, cached: true };
+    }
+    const resp = await fetch(parsed.toString(), {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://www.nicovideo.jp/"
+      },
+      signal: AbortSignal.timeout(6e3)
+    });
+    if (!resp.ok) {
+      throw Object.assign(new Error("\u30B5\u30E0\u30CD\u30A4\u30EB\u306E\u53D6\u5F97\u306B\u5931\u6557\u3057\u307E\u3057\u305F"), { status: resp.status });
+    }
+    const ct = (resp.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase();
+    if (!ct.startsWith("image/")) {
+      throw Object.assign(new Error("\u753B\u50CF\u4EE5\u5916\u306E\u30EC\u30B9\u30DD\u30F3\u30B9\u3067\u3059"), { status: 415 });
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > 2 * 1024 * 1024) {
+      throw Object.assign(new Error("\u753B\u50CF\u30B5\u30A4\u30BA\u304C\u5927\u304D\u3059\u304E\u307E\u3059"), { status: 413 });
+    }
+    const dataUrl = `data:${ct};base64,${buf.toString("base64")}`;
+    if (thumbBase64Cache.size > 300) {
+      for (const [k, v] of thumbBase64Cache.entries()) {
+        if (v.expiresAt <= now) thumbBase64Cache.delete(k);
+      }
+      if (thumbBase64Cache.size > 300) thumbBase64Cache.clear();
+    }
+    thumbBase64Cache.set(rawUrl, { dataUrl, contentType: ct, buf, expiresAt: now + 30 * 60 * 1e3 });
+    return { dataUrl, contentType: ct, buf, cached: false };
+  };
   const handleThumbBase64 = async (req, res) => {
     const rawUrl = String(req.query.url || "").trim();
     if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
       return res.status(400).json({ ok: false, success: false, error: "\u6709\u52B9\u306A\u753B\u50CFURL\u3092\u6307\u5B9A\u3057\u3066\u304F\u3060\u3055\u3044" });
     }
-    let parsed;
     try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return res.status(400).json({ ok: false, success: false, error: "Invalid URL" });
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) || host === "::1") {
-      return res.status(403).json({ ok: false, success: false, error: "Forbidden host" });
-    }
-    const now = Date.now();
-    const cached = thumbBase64Cache.get(rawUrl);
-    if (cached && cached.expiresAt > now) {
-      res.setHeader("Cache-Control", "public, max-age=900, s-maxage=900");
-      return res.json({ ok: true, success: true, cached: true, dataUrl: cached.dataUrl });
-    }
-    try {
-      const resp = await fetch(parsed.toString(), {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          "Referer": "https://www.nicovideo.jp/"
-        },
-        signal: AbortSignal.timeout(6e3)
-      });
-      if (!resp.ok) {
-        return res.status(resp.status).json({ ok: false, success: false, error: "\u30B5\u30E0\u30CD\u30A4\u30EB\u306E\u53D6\u5F97\u306B\u5931\u6557\u3057\u307E\u3057\u305F" });
-      }
-      const ct = (resp.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase();
-      if (!ct.startsWith("image/")) {
-        return res.status(415).json({ ok: false, success: false, error: "\u753B\u50CF\u4EE5\u5916\u306E\u30EC\u30B9\u30DD\u30F3\u30B9\u3067\u3059" });
-      }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length > 2 * 1024 * 1024) {
-        return res.status(413).json({ ok: false, success: false, error: "\u753B\u50CF\u30B5\u30A4\u30BA\u304C\u5927\u304D\u3059\u304E\u307E\u3059" });
-      }
-      const dataUrl = `data:${ct};base64,${buf.toString("base64")}`;
-      if (thumbBase64Cache.size > 300) {
-        for (const [k, v] of thumbBase64Cache.entries()) {
-          if (v.expiresAt <= now) thumbBase64Cache.delete(k);
-        }
-        if (thumbBase64Cache.size > 300) thumbBase64Cache.clear();
-      }
-      thumbBase64Cache.set(rawUrl, { dataUrl, expiresAt: now + 15 * 60 * 1e3 });
-      res.setHeader("Cache-Control", "public, max-age=900, s-maxage=900");
-      return res.json({ ok: true, success: true, cached: false, dataUrl });
+      const result = await fetchAndCacheThumb(rawUrl);
+      res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=86400");
+      return res.json({ ok: true, success: true, cached: result.cached, dataUrl: result.dataUrl });
     } catch (err) {
-      return res.status(502).json({ ok: false, success: false, error: err?.message || "\u30B5\u30E0\u30CD\u30A4\u30EB\u5909\u63DB\u30A8\u30E9\u30FC" });
+      const status = typeof err?.status === "number" ? err.status : 502;
+      return res.status(status).json({ ok: false, success: false, error: err?.message || "\u30B5\u30E0\u30CD\u30A4\u30EB\u5909\u63DB\u30A8\u30E9\u30FC" });
     }
   };
   app2.get("/api/thumb-base64", handleThumbBase64);
   app2.get("/api/nico-base64", handleThumbBase64);
+  app2.get("/api/thumb", async (req, res) => {
+    const rawUrl = String(req.query.url || "").trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      return res.status(400).json({ ok: false, success: false, error: "\u6709\u52B9\u306A\u753B\u50CFURL\u3092\u6307\u5B9A\u3057\u3066\u304F\u3060\u3055\u3044" });
+    }
+    try {
+      const result = await fetchAndCacheThumb(rawUrl);
+      res.setHeader("Content-Type", result.contentType);
+      res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=86400");
+      return res.send(result.buf);
+    } catch (err) {
+      const status = typeof err?.status === "number" ? err.status : 502;
+      return res.status(status).json({ ok: false, success: false, error: err?.message || "\u30B5\u30E0\u30CD\u30A4\u30EB\u53D6\u5F97\u30A8\u30E9\u30FC" });
+    }
+  });
   function formatSecToDuration(sec) {
     const total = Math.max(0, Math.floor(Number(sec) || 0));
     const h = Math.floor(total / 3600);
@@ -338,6 +360,8 @@ function createApiApp() {
         id,
         title: String(row.title || `\u52D5\u753B ${id}`),
         channel: row.channelId ? `\u516C\u5F0F\u30C1\u30E3\u30F3\u30CD\u30EB (${row.channelId})` : row.userId ? `\u30E6\u30FC\u30B6\u30FC ${row.userId}` : "\u30CB\u30B3\u30CB\u30B3\u52D5\u753B",
+        userId: row.userId ? String(row.userId) : void 0,
+        channelId: row.channelId ? String(row.channelId) : void 0,
         channel_url: row.channelId ? `https://ch.nicovideo.jp/ch${row.channelId}` : row.userId ? `https://www.nicovideo.jp/user/${row.userId}` : "",
         channelAvatar: "https://img.nicoprofile.nimg.jp/usericon/defaults/blank.jpg",
         thumbnail: row.thumbnailUrl || `https://nicovideo.cdn.nimg.jp/thumbnails/${id.replace(/\D/g, "")}/${id.replace(/\D/g, "")}`,
@@ -2555,6 +2579,8 @@ Cookie: ${allCookies}\r
     const termRaw = (req.query.term || "24h").trim();
     const validTerms = ["hour", "24h", "week", "month", "total"];
     const term = validTerms.includes(termRaw) ? termRaw : "24h";
+    const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
+    const limit = Math.min(100, Math.max(12, parseInt(String(req.query.limit || "60"), 10) || 60));
     const nvapiGenreMap = {
       all: "all",
       game: "game",
@@ -2571,9 +2597,19 @@ Cookie: ${allCookies}\r
         );
         if (resp.ok) {
           const json = await resp.json();
-          const items = (json?.data?.items || []).slice(0, 24).map(mapNvapiEssentialToVideo);
-          if (items.length > 0) {
-            return res.json({ success: true, items, total: items.length, source: "nvapi", term });
+          const allRaw = Array.isArray(json?.data?.items) ? json.data.items : [];
+          const offset = (page - 1) * limit;
+          const items = allRaw.slice(offset, offset + limit).map(mapNvapiEssentialToVideo);
+          if (items.length > 0 || page > 1) {
+            return res.json({
+              success: true,
+              items,
+              total: allRaw.length,
+              hasMore: offset + items.length < allRaw.length,
+              source: "nvapi",
+              term,
+              page
+            });
           }
         }
       } catch (err) {
@@ -2586,22 +2622,38 @@ Cookie: ${allCookies}\r
         q: "",
         sort: "v",
         order: "d",
-        page: 1,
-        limit: 24,
+        page,
+        limit: Math.min(50, limit),
         genre,
         recentDays: termDaysMap[term] ?? 7
       });
       if (result.items.length > 0) {
-        return res.json({ success: true, items: result.items, total: result.items.length, source: "snapshot", term });
+        return res.json({
+          success: true,
+          items: result.items,
+          total: result.total || result.items.length,
+          hasMore: result.hasNext,
+          source: "snapshot",
+          term,
+          page
+        });
       }
-      const wider = await searchNiconicoSnapshot({ q: "", sort: "v", order: "d", page: 1, limit: 24, genre });
+      const wider = await searchNiconicoSnapshot({ q: "", sort: "v", order: "d", page, limit: Math.min(50, limit), genre });
       if (wider.items.length > 0) {
-        return res.json({ success: true, items: wider.items, total: wider.items.length, source: "snapshot", term });
+        return res.json({
+          success: true,
+          items: wider.items,
+          total: wider.total || wider.items.length,
+          hasMore: wider.hasNext,
+          source: "snapshot",
+          term,
+          page
+        });
       }
     } catch (err) {
       console.warn("/api/nico/ranking snapshot error:", err);
     }
-    return res.json({ success: true, items: FALLBACK_VIDEOS, total: FALLBACK_VIDEOS.length });
+    return res.json({ success: true, items: page === 1 ? FALLBACK_VIDEOS : [], total: FALLBACK_VIDEOS.length, hasMore: false });
   });
   const subtitleCache = /* @__PURE__ */ new Map();
   const json3ToVtt = (jsonText) => {
@@ -2750,9 +2802,42 @@ Cookie: ${allCookies}\r
           }
           if (rawComments.length > 0) {
             const ownerList = rawComments.filter((c) => c.__fork === "owner");
-            const otherList = rawComments.filter((c) => c.__fork !== "owner");
-            otherList.sort((a, b) => Number(a.vposMs || 0) - Number(b.vposMs || 0));
-            const merged = [...ownerList, ...otherList.slice(0, Math.max(0, 400 - ownerList.length))];
+            const otherRaw = rawComments.filter((c) => c.__fork !== "owner");
+            otherRaw.sort((a, b) => Number(a.vposMs || 0) - Number(b.vposMs || 0));
+            const normalizeGreetingKey = (text) => {
+              const t = String(text || "").trim().replace(/[!！?？wｗ。、〜~\s]+$/g, "");
+              if (/^うぽつ(?:です|でした|ー+|っす)?$/i.test(t) || t === "\u3046\u307D") return "upotsu";
+              if (/^(?:おつ|おつかれ|お疲れ|お疲れ様|おつかれさま)(?:です|でした)?$/i.test(t)) return "otsu";
+              if (/^(?:1|１|いち)コメ$/i.test(t)) return "1kome";
+              if (/^(?:初見|しょけん)(?:です)?$/i.test(t)) return "shoken";
+              return null;
+            };
+            const greetingBucketSeen = /* @__PURE__ */ new Map();
+            const thinnedOther = [];
+            for (const c of otherRaw) {
+              const gKey = normalizeGreetingKey(c.body);
+              if (gKey) {
+                const bucket = Math.floor(Number(c.vposMs || 0) / 15e3);
+                const mapKey = `${gKey}:${bucket}`;
+                const cnt = greetingBucketSeen.get(mapKey) || 0;
+                const totalKey = `${gKey}:total`;
+                const totalCnt = greetingBucketSeen.get(totalKey) || 0;
+                if (cnt >= 1 || totalCnt >= 3) continue;
+                greetingBucketSeen.set(mapKey, cnt + 1);
+                greetingBucketSeen.set(totalKey, totalCnt + 1);
+              }
+              thinnedOther.push(c);
+            }
+            const maxOther = Math.max(0, 800 - ownerList.length);
+            let sampledOther = thinnedOther;
+            if (thinnedOther.length > maxOther && maxOther > 0) {
+              sampledOther = [];
+              const step = thinnedOther.length / maxOther;
+              for (let i = 0; i < maxOther; i++) {
+                sampledOther.push(thinnedOther[Math.min(thinnedOther.length - 1, Math.floor(i * step))]);
+              }
+            }
+            const merged = [...ownerList, ...sampledOther];
             merged.sort((a, b) => Number(a.vposMs || 0) - Number(b.vposMs || 0));
             const seen = /* @__PURE__ */ new Set();
             const comments = [];
@@ -2924,30 +3009,161 @@ Cookie: ${allCookies}\r
       return res.status(404).json({ success: false, error: e.message || "Not found" });
     }
   });
+  const relatedRecommendCache = /* @__PURE__ */ new Map();
+  const relatedKeywordHintCache = /* @__PURE__ */ new Map();
+  function extractShortKeywordTerms(raw) {
+    const cleaned = String(raw || "").replace(/【[^】]*】/g, " ").replace(/\[[^\]]*\]/g, " ").replace(/（[^）]*）/g, " ").replace(/\([^)]*\)/g, " ").replace(/「([^」]+)」/g, " $1 ").replace(/[\/／|｜\-〜～・:：!！?？]+/g, " ").trim();
+    const parts = cleaned.split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 2 && !/^(sm|so|nm)\d+$/i.test(s));
+    const unique = [];
+    for (const p of parts) {
+      if (!unique.includes(p)) unique.push(p);
+    }
+    return unique.slice(0, 4);
+  }
+  async function getRelatedSearchTerms(id, qHint) {
+    const now = Date.now();
+    const cached = relatedKeywordHintCache.get(id);
+    if (cached && cached.expiresAt > now) {
+      return cached.terms;
+    }
+    const terms = [];
+    try {
+      const d = await fetchNicoWatchV3Guest(id);
+      const tags = Array.isArray(d?.tag?.items) ? d.tag.items.map((t) => String(t?.name || "").trim()).filter((t) => t.length >= 2) : [];
+      for (const t of tags.slice(0, 4)) {
+        if (!terms.includes(t)) terms.push(t);
+      }
+      const titleTerms = extractShortKeywordTerms(String(d?.video?.title || ""));
+      for (const w of titleTerms) {
+        if (!terms.includes(w)) terms.push(w);
+      }
+    } catch {
+    }
+    for (const w of extractShortKeywordTerms(qHint)) {
+      if (!terms.includes(w)) terms.push(w);
+    }
+    if (terms.length > 0) {
+      if (relatedKeywordHintCache.size > 150) relatedKeywordHintCache.clear();
+      relatedKeywordHintCache.set(id, { terms, expiresAt: now + 15 * 60 * 1e3 });
+    }
+    return terms;
+  }
   app2.get("/api/nico/related/:id", async (req, res) => {
     const id = sanitizeId(req.params.id);
+    const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
+    const limit = Math.min(30, Math.max(10, parseInt(String(req.query.limit || "18"), 10) || 18));
+    const qHint = String(req.query.q || "").trim();
     try {
-      const resp = await fetch(
-        `https://nvapi.nicovideo.jp/v1/recommend?recipeId=video_watch_recommendation&videoId=${encodeURIComponent(id)}&site=nicovideo&_frontendId=6`,
-        { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5e3) }
-      );
-      if (!resp.ok) return res.json({ success: false, items: [] });
-      const json = await resp.json();
-      const items = (json?.data?.items || []).filter((it) => it?.contentType === "video" && it?.content?.id).slice(0, 14).map((it) => mapNvapiEssentialToVideo(it.content));
-      return res.json({ success: true, items });
-    } catch (err) {
-      return res.json({ success: false, items: [] });
+      let recItems = [];
+      const now = Date.now();
+      const cached = relatedRecommendCache.get(id);
+      if (cached && cached.expiresAt > now) {
+        recItems = cached.items;
+      } else {
+        const resp = await fetch(
+          `https://nvapi.nicovideo.jp/v1/recommend?recipeId=video_watch_recommendation&videoId=${encodeURIComponent(id)}&site=nicovideo&_frontendId=6`,
+          { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(7e3) }
+        );
+        if (resp.ok) {
+          const json = await resp.json();
+          recItems = (json?.data?.items || []).filter((it) => it?.contentType === "video" && it?.content?.id).map((it) => mapNvapiEssentialToVideo(it.content));
+          if (recItems.length > 0) {
+            if (relatedRecommendCache.size > 100) relatedRecommendCache.clear();
+            relatedRecommendCache.set(id, { items: recItems, expiresAt: now + 5 * 60 * 1e3 });
+          }
+        }
+      }
+      if (page === 1 && recItems.length > 0) {
+        const slice = recItems.slice(0, limit);
+        return res.json({
+          success: true,
+          items: slice,
+          page: 1,
+          hasMore: true
+        });
+      }
+      const startIdx = (page - 1) * limit;
+      if (page > 1 && startIdx < recItems.length) {
+        const recSlice = recItems.slice(startIdx, startIdx + limit);
+        if (recSlice.length >= Math.min(8, limit)) {
+          return res.json({
+            success: true,
+            items: recSlice,
+            page,
+            hasMore: true
+          });
+        }
+      }
+      const candidateTerms = await getRelatedSearchTerms(id, qHint);
+      if (candidateTerms.length === 0) {
+        const recLeft2 = startIdx < recItems.length ? recItems.slice(startIdx) : [];
+        return res.json({ success: true, items: recLeft2, page, hasMore: false });
+      }
+      const recPages = recItems.length > 0 ? Math.max(1, Math.ceil(recItems.length / limit)) : 0;
+      const snapPage = recPages === 0 ? page : Math.max(1, page - recPages + (startIdx < recItems.length ? 1 : 0));
+      let snapResult = { items: [], total: 0, hasNext: false };
+      for (const term of candidateTerms) {
+        try {
+          const attempt = await searchNiconicoSnapshot({
+            q: term,
+            sort: "v",
+            order: "d",
+            page: snapPage,
+            limit
+          });
+          if (attempt.items.length > 0) {
+            snapResult = attempt;
+            break;
+          }
+        } catch {
+        }
+      }
+      const recLeft = startIdx < recItems.length ? recItems.slice(startIdx) : [];
+      const seen = /* @__PURE__ */ new Set([id, ...recLeft.map((v) => v.nicoId || v.id)]);
+      const combined = [...recLeft];
+      for (const item of snapResult.items) {
+        const key = item.nicoId || item.id;
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        combined.push(item);
+      }
+      return res.json({
+        success: true,
+        items: combined,
+        page,
+        hasMore: Boolean(snapResult.hasNext)
+      });
+    } catch {
+      return res.json({ success: false, items: [], page, hasMore: false });
     }
   });
   app2.get("/api/nico/user/:userId", async (req, res) => {
     const userId = String(req.params.userId || "").replace(/\D/g, "");
     if (!userId) return res.status(400).json({ success: false, error: "Invalid userId" });
+    const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
+    const pageSize = Math.min(100, Math.max(12, parseInt(String(req.query.pageSize || "60"), 10) || 60));
     try {
+      if (page > 1) {
+        const vRes2 = await fetch(
+          `https://nvapi.nicovideo.jp/v3/users/${userId}/videos?sortKey=registeredAt&sortOrder=desc&pageSize=${pageSize}&page=${page}`,
+          { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6e3) }
+        );
+        const vJson2 = vRes2.ok ? await vRes2.json() : null;
+        const videos2 = (vJson2?.data?.items || []).map(mapNvapiEssentialToVideo);
+        const totalVideos2 = Number(vJson2?.data?.totalCount || 0);
+        return res.json({
+          success: true,
+          totalVideos: totalVideos2,
+          videos: videos2,
+          page,
+          hasMore: videos2.length > 0 && (totalVideos2 > page * pageSize || videos2.length >= pageSize)
+        });
+      }
       const [uRes, vRes, mRes, sRes] = await Promise.all([
-        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5e3) }),
-        fetch(`https://nvapi.nicovideo.jp/v3/users/${userId}/videos?sortKey=registeredAt&sortOrder=desc&pageSize=24&page=1`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5e3) }),
-        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/mylists?sampleItemCount=3`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5e3) }),
-        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/series?page=1&pageSize=12`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5e3) })
+        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6e3) }),
+        fetch(`https://nvapi.nicovideo.jp/v3/users/${userId}/videos?sortKey=registeredAt&sortOrder=desc&pageSize=${pageSize}&page=1`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6e3) }),
+        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/mylists?sampleItemCount=5`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6e3) }),
+        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/series?page=1&pageSize=30`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6e3) })
       ]);
       const uJson = uRes.ok ? await uRes.json() : null;
       const vJson = vRes.ok ? await vRes.json() : null;
@@ -2966,6 +3182,7 @@ Cookie: ${allCookies}\r
         isPremium: Boolean(userRaw.isPremium)
       };
       const videos = (vJson?.data?.items || []).map(mapNvapiEssentialToVideo);
+      const totalVideos = Number(vJson?.data?.totalCount || videos.length);
       const mylists = (mJson?.data?.mylists || []).map((m) => ({
         id: String(m.id),
         name: String(m.name),
@@ -2981,8 +3198,10 @@ Cookie: ${allCookies}\r
       return res.json({
         success: true,
         user,
-        totalVideos: Number(vJson?.data?.totalCount || videos.length),
+        totalVideos,
         videos,
+        page: 1,
+        hasMore: videos.length > 0 && (totalVideos > videos.length || videos.length >= pageSize),
         mylists,
         series
       });
@@ -2995,8 +3214,8 @@ Cookie: ${allCookies}\r
     if (!mylistId) return res.status(400).json({ success: false, error: "Invalid mylistId" });
     try {
       const resp = await fetch(
-        `https://nvapi.nicovideo.jp/v2/mylists/${mylistId}?pageSize=30&page=1`,
-        { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5e3) }
+        `https://nvapi.nicovideo.jp/v2/mylists/${mylistId}?pageSize=100&page=1`,
+        { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6e3) }
       );
       if (!resp.ok) return res.status(resp.status).json({ success: false, error: "Mylist fetch failed" });
       const json = await resp.json();

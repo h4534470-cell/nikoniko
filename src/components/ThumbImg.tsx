@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../utils/apiRoute';
 import { AppSettings } from '../types';
 
 const thumbBase64Cache = new Map<string, string>();
 const thumbBase64Pending = new Map<string, Promise<string>>();
+const TRANSPARENT_PIXEL =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 export async function resolveThumbnailDataUrl(
   url: string,
@@ -30,7 +32,7 @@ export async function resolveThumbnailDataUrl(
       if (resp.ok) {
         const json = await resp.json();
         if (json?.dataUrl && typeof json.dataUrl === 'string') {
-          if (thumbBase64Cache.size > 300) thumbBase64Cache.clear();
+          if (thumbBase64Cache.size > 400) thumbBase64Cache.clear();
           thumbBase64Cache.set(raw, json.dataUrl);
           return json.dataUrl;
         }
@@ -56,15 +58,47 @@ export const ThumbImg: React.FC<ThumbImgProps> = ({
   thumbMethod = 'server',
   apiRouteMethod = 'auto',
   alt = '',
+  loading = 'lazy',
+  decoding = 'async',
   ...rest
 }) => {
-  const cleanSrc = String(src || '');
-  const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
-    if (thumbMethod === 'server' && cleanSrc) {
-      return thumbBase64Cache.get(cleanSrc) || cleanSrc;
-    }
-    return cleanSrc;
+  const cleanSrc = String(src || '').trim();
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const shouldLazyGate = loading !== 'eager' && typeof IntersectionObserver === 'function';
+
+  const [isVisible, setIsVisible] = useState<boolean>(() => {
+    if (!shouldLazyGate) return true;
+    if (cleanSrc && thumbBase64Cache.has(cleanSrc)) return true;
+    return false;
   });
+
+  const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
+    if (!cleanSrc) return '';
+    if (thumbMethod === 'server' && thumbBase64Cache.has(cleanSrc)) {
+      return thumbBase64Cache.get(cleanSrc)!;
+    }
+    return shouldLazyGate ? TRANSPARENT_PIXEL : cleanSrc;
+  });
+
+  useEffect(() => {
+    if (!shouldLazyGate || isVisible) return;
+    const node = imgRef.current;
+    if (!node) {
+      setIsVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '300px 0px', threshold: 0.01 }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [shouldLazyGate, isVisible, cleanSrc]);
 
   useEffect(() => {
     let active = true;
@@ -72,13 +106,16 @@ export const ThumbImg: React.FC<ThumbImgProps> = ({
       setResolvedSrc('');
       return;
     }
-    if (thumbMethod !== 'server' || !/^https?:\/\//i.test(cleanSrc)) {
-      setResolvedSrc(cleanSrc);
+    if (thumbMethod === 'server' && thumbBase64Cache.has(cleanSrc)) {
+      setResolvedSrc(thumbBase64Cache.get(cleanSrc)!);
       return;
     }
-    const cached = thumbBase64Cache.get(cleanSrc);
-    if (cached) {
-      setResolvedSrc(cached);
+    if (!isVisible) {
+      setResolvedSrc(TRANSPARENT_PIXEL);
+      return;
+    }
+    if (thumbMethod !== 'server' || !/^https?:\/\//i.test(cleanSrc)) {
+      setResolvedSrc(cleanSrc);
       return;
     }
     resolveThumbnailDataUrl(cleanSrc, thumbMethod, apiRouteMethod).then((out) => {
@@ -87,14 +124,18 @@ export const ThumbImg: React.FC<ThumbImgProps> = ({
     return () => {
       active = false;
     };
-  }, [cleanSrc, thumbMethod, apiRouteMethod]);
+  }, [cleanSrc, thumbMethod, apiRouteMethod, isVisible]);
 
   return (
     <img
-      src={resolvedSrc || cleanSrc}
+      ref={imgRef}
+      src={resolvedSrc || (isVisible ? cleanSrc : TRANSPARENT_PIXEL)}
       alt={alt}
+      loading={loading}
+      decoding={decoding}
       referrerPolicy="no-referrer"
       {...rest}
     />
   );
 };
+

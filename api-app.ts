@@ -195,18 +195,17 @@ export function createApiApp(): express.Express {
     });
   });
 
-  // Base64 Thumbnail Proxy Endpoint (with SSRF guard & 15-min memory cache)
-  const thumbBase64Cache = new Map<string, { dataUrl: string; expiresAt: number }>();
-  const handleThumbBase64 = async (req: express.Request, res: express.Response) => {
-    const rawUrl = String(req.query.url || '').trim();
-    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
-      return res.status(400).json({ ok: false, success: false, error: '有効な画像URLを指定してください' });
-    }
+  // Base64 & Binary Thumbnail Proxy Endpoints (with SSRF guard & Cache-Control for Workers caches.default)
+  const thumbBase64Cache = new Map<string, { dataUrl: string; contentType: string; buf: Buffer; expiresAt: number }>();
+  const fetchAndCacheThumb = async (rawUrl: string): Promise<{ dataUrl: string; contentType: string; buf: Buffer; cached: boolean }> => {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
     } catch {
-      return res.status(400).json({ ok: false, success: false, error: 'Invalid URL' });
+      throw Object.assign(new Error('Invalid URL'), { status: 400 });
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw Object.assign(new Error('有効な画像URLを指定してください'), { status: 400 });
     }
     const host = parsed.hostname.toLowerCase();
     if (
@@ -220,51 +219,76 @@ export function createApiApp(): express.Express {
       /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
       host === '::1'
     ) {
-      return res.status(403).json({ ok: false, success: false, error: 'Forbidden host' });
+      throw Object.assign(new Error('Forbidden host'), { status: 403 });
     }
 
     const now = Date.now();
     const cached = thumbBase64Cache.get(rawUrl);
     if (cached && cached.expiresAt > now) {
-      res.setHeader('Cache-Control', 'public, max-age=900, s-maxage=900');
-      return res.json({ ok: true, success: true, cached: true, dataUrl: cached.dataUrl });
+      return { dataUrl: cached.dataUrl, contentType: cached.contentType, buf: cached.buf, cached: true };
     }
 
+    const resp = await fetch(parsed.toString(), {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://www.nicovideo.jp/'
+      },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!resp.ok) {
+      throw Object.assign(new Error('サムネイルの取得に失敗しました'), { status: resp.status });
+    }
+    const ct = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (!ct.startsWith('image/')) {
+      throw Object.assign(new Error('画像以外のレスポンスです'), { status: 415 });
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > 2 * 1024 * 1024) {
+      throw Object.assign(new Error('画像サイズが大きすぎます'), { status: 413 });
+    }
+    const dataUrl = `data:${ct};base64,${buf.toString('base64')}`;
+    if (thumbBase64Cache.size > 300) {
+      for (const [k, v] of thumbBase64Cache.entries()) {
+        if (v.expiresAt <= now) thumbBase64Cache.delete(k);
+      }
+      if (thumbBase64Cache.size > 300) thumbBase64Cache.clear();
+    }
+    thumbBase64Cache.set(rawUrl, { dataUrl, contentType: ct, buf, expiresAt: now + 30 * 60 * 1000 });
+    return { dataUrl, contentType: ct, buf, cached: false };
+  };
+
+  const handleThumbBase64 = async (req: express.Request, res: express.Response) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      return res.status(400).json({ ok: false, success: false, error: '有効な画像URLを指定してください' });
+    }
     try {
-      const resp = await fetch(parsed.toString(), {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          'Referer': 'https://www.nicovideo.jp/'
-        },
-        signal: AbortSignal.timeout(6000)
-      });
-      if (!resp.ok) {
-        return res.status(resp.status).json({ ok: false, success: false, error: 'サムネイルの取得に失敗しました' });
-      }
-      const ct = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
-      if (!ct.startsWith('image/')) {
-        return res.status(415).json({ ok: false, success: false, error: '画像以外のレスポンスです' });
-      }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length > 2 * 1024 * 1024) {
-        return res.status(413).json({ ok: false, success: false, error: '画像サイズが大きすぎます' });
-      }
-      const dataUrl = `data:${ct};base64,${buf.toString('base64')}`;
-      if (thumbBase64Cache.size > 300) {
-        for (const [k, v] of thumbBase64Cache.entries()) {
-          if (v.expiresAt <= now) thumbBase64Cache.delete(k);
-        }
-        if (thumbBase64Cache.size > 300) thumbBase64Cache.clear();
-      }
-      thumbBase64Cache.set(rawUrl, { dataUrl, expiresAt: now + 15 * 60 * 1000 });
-      res.setHeader('Cache-Control', 'public, max-age=900, s-maxage=900');
-      return res.json({ ok: true, success: true, cached: false, dataUrl });
+      const result = await fetchAndCacheThumb(rawUrl);
+      res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+      return res.json({ ok: true, success: true, cached: result.cached, dataUrl: result.dataUrl });
     } catch (err: any) {
-      return res.status(502).json({ ok: false, success: false, error: err?.message || 'サムネイル変換エラー' });
+      const status = typeof err?.status === 'number' ? err.status : 502;
+      return res.status(status).json({ ok: false, success: false, error: err?.message || 'サムネイル変換エラー' });
     }
   };
   app.get('/api/thumb-base64', handleThumbBase64);
   app.get('/api/nico-base64', handleThumbBase64);
+
+  app.get('/api/thumb', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      return res.status(400).json({ ok: false, success: false, error: '有効な画像URLを指定してください' });
+    }
+    try {
+      const result = await fetchAndCacheThumb(rawUrl);
+      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+      return res.send(result.buf);
+    } catch (err: any) {
+      const status = typeof err?.status === 'number' ? err.status : 502;
+      return res.status(status).json({ ok: false, success: false, error: err?.message || 'サムネイル取得エラー' });
+    }
+  });
 
   // Real Live Search Engine Helpers (Niconico Snapshot API v2 + YouTube Live Search)
   function formatSecToDuration(sec: number): string {
@@ -365,6 +389,8 @@ export function createApiApp(): express.Express {
         id,
         title: String(row.title || `動画 ${id}`),
         channel: row.channelId ? `公式チャンネル (${row.channelId})` : (row.userId ? `ユーザー ${row.userId}` : 'ニコニコ動画'),
+        userId: row.userId ? String(row.userId) : undefined,
+        channelId: row.channelId ? String(row.channelId) : undefined,
         channel_url: row.channelId
           ? `https://ch.nicovideo.jp/ch${row.channelId}`
           : (row.userId ? `https://www.nicovideo.jp/user/${row.userId}` : ''),
@@ -2902,6 +2928,8 @@ export function createApiApp(): express.Express {
     const termRaw = ((req.query.term as string) || '24h').trim();
     const validTerms = ['hour', '24h', 'week', 'month', 'total'];
     const term = validTerms.includes(termRaw) ? termRaw : '24h';
+    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(100, Math.max(12, parseInt(String(req.query.limit || '60'), 10) || 60));
 
     // Official nvapi genre ranking (returns real owner names, avatars, counts)
     const nvapiGenreMap: Record<string, string> = {
@@ -2921,9 +2949,19 @@ export function createApiApp(): express.Express {
         );
         if (resp.ok) {
           const json = await resp.json();
-          const items = (json?.data?.items || []).slice(0, 24).map(mapNvapiEssentialToVideo);
-          if (items.length > 0) {
-            return res.json({ success: true, items, total: items.length, source: 'nvapi', term });
+          const allRaw = Array.isArray(json?.data?.items) ? json.data.items : [];
+          const offset = (page - 1) * limit;
+          const items = allRaw.slice(offset, offset + limit).map(mapNvapiEssentialToVideo);
+          if (items.length > 0 || page > 1) {
+            return res.json({
+              success: true,
+              items,
+              total: allRaw.length,
+              hasMore: offset + items.length < allRaw.length,
+              source: 'nvapi',
+              term,
+              page
+            });
           }
         }
       } catch (err) {
@@ -2937,23 +2975,39 @@ export function createApiApp(): express.Express {
         q: '',
         sort: 'v',
         order: 'd',
-        page: 1,
-        limit: 24,
+        page,
+        limit: Math.min(50, limit),
         genre,
         recentDays: termDaysMap[term] ?? 7
       });
       if (result.items.length > 0) {
-        return res.json({ success: true, items: result.items, total: result.items.length, source: 'snapshot', term });
+        return res.json({
+          success: true,
+          items: result.items,
+          total: result.total || result.items.length,
+          hasMore: result.hasNext,
+          source: 'snapshot',
+          term,
+          page
+        });
       }
-      const wider = await searchNiconicoSnapshot({ q: '', sort: 'v', order: 'd', page: 1, limit: 24, genre });
+      const wider = await searchNiconicoSnapshot({ q: '', sort: 'v', order: 'd', page, limit: Math.min(50, limit), genre });
       if (wider.items.length > 0) {
-        return res.json({ success: true, items: wider.items, total: wider.items.length, source: 'snapshot', term });
+        return res.json({
+          success: true,
+          items: wider.items,
+          total: wider.total || wider.items.length,
+          hasMore: wider.hasNext,
+          source: 'snapshot',
+          term,
+          page
+        });
       }
     } catch (err) {
       console.warn('/api/nico/ranking snapshot error:', err);
     }
 
-    return res.json({ success: true, items: FALLBACK_VIDEOS, total: FALLBACK_VIDEOS.length });
+    return res.json({ success: true, items: page === 1 ? FALLBACK_VIDEOS : [], total: FALLBACK_VIDEOS.length, hasMore: false });
   });
 
   const subtitleCache = new Map<string, { payload: any; expiresAt: number }>();
@@ -3120,11 +3174,50 @@ export function createApiApp(): express.Express {
             }
           }
           if (rawComments.length > 0) {
-            // 投稿者コメント(owner)を落とさず時刻順に保持
+            // 投稿者コメント(owner)を保持しつつ、時間軸全体から均等にコメントを抽出（冒頭の「うぽつ」偏重を防止）
             const ownerList = rawComments.filter((c) => c.__fork === 'owner');
-            const otherList = rawComments.filter((c) => c.__fork !== 'owner');
-            otherList.sort((a, b) => Number(a.vposMs || 0) - Number(b.vposMs || 0));
-            const merged = [...ownerList, ...otherList.slice(0, Math.max(0, 400 - ownerList.length))];
+            const otherRaw = rawComments.filter((c) => c.__fork !== 'owner');
+            otherRaw.sort((a, b) => Number(a.vposMs || 0) - Number(b.vposMs || 0));
+
+            const normalizeGreetingKey = (text: string): string | null => {
+              const t = String(text || '').trim().replace(/[!！?？wｗ。、〜~\s]+$/g, '');
+              if (/^うぽつ(?:です|でした|ー+|っす)?$/i.test(t) || t === 'うぽ') return 'upotsu';
+              if (/^(?:おつ|おつかれ|お疲れ|お疲れ様|おつかれさま)(?:です|でした)?$/i.test(t)) return 'otsu';
+              if (/^(?:1|１|いち)コメ$/i.test(t)) return '1kome';
+              if (/^(?:初見|しょけん)(?:です)?$/i.test(t)) return 'shoken';
+              return null;
+            };
+
+            // 15秒バケットごとに同種の挨拶コメント（「うぽつ」等）を最大1件までに抑制
+            const greetingBucketSeen = new Map<string, number>();
+            const thinnedOther: any[] = [];
+            for (const c of otherRaw) {
+              const gKey = normalizeGreetingKey(c.body);
+              if (gKey) {
+                const bucket = Math.floor(Number(c.vposMs || 0) / 15000);
+                const mapKey = `${gKey}:${bucket}`;
+                const cnt = greetingBucketSeen.get(mapKey) || 0;
+                // 動画全体でも同じ挨拶を出しすぎないよう上限を設ける
+                const totalKey = `${gKey}:total`;
+                const totalCnt = greetingBucketSeen.get(totalKey) || 0;
+                if (cnt >= 1 || totalCnt >= 3) continue;
+                greetingBucketSeen.set(mapKey, cnt + 1);
+                greetingBucketSeen.set(totalKey, totalCnt + 1);
+              }
+              thinnedOther.push(c);
+            }
+
+            const maxOther = Math.max(0, 800 - ownerList.length);
+            let sampledOther = thinnedOther;
+            if (thinnedOther.length > maxOther && maxOther > 0) {
+              sampledOther = [];
+              const step = thinnedOther.length / maxOther;
+              for (let i = 0; i < maxOther; i++) {
+                sampledOther.push(thinnedOther[Math.min(thinnedOther.length - 1, Math.floor(i * step))]);
+              }
+            }
+
+            const merged = [...ownerList, ...sampledOther];
             merged.sort((a, b) => Number(a.vposMs || 0) - Number(b.vposMs || 0));
 
             const seen = new Set<string>();
@@ -3303,23 +3396,157 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Related videos via nvapi recommendation
+  // Related videos via nvapi recommendation + paginated tag/keyword search fallback
+  const relatedRecommendCache = new Map<string, { items: any[]; expiresAt: number }>();
+  const relatedKeywordHintCache = new Map<string, { terms: string[]; expiresAt: number }>();
+
+  function extractShortKeywordTerms(raw: string): string[] {
+    const cleaned = String(raw || '')
+      .replace(/【[^】]*】/g, ' ')
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/（[^）]*）/g, ' ')
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/「([^」]+)」/g, ' $1 ')
+      .replace(/[\/／|｜\-〜～・:：!！?？]+/g, ' ')
+      .trim();
+    const parts = cleaned
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2 && !/^(sm|so|nm)\d+$/i.test(s));
+    const unique: string[] = [];
+    for (const p of parts) {
+      if (!unique.includes(p)) unique.push(p);
+    }
+    return unique.slice(0, 4);
+  }
+
+  async function getRelatedSearchTerms(id: string, qHint: string): Promise<string[]> {
+    const now = Date.now();
+    const cached = relatedKeywordHintCache.get(id);
+    if (cached && cached.expiresAt > now) {
+      return cached.terms;
+    }
+    const terms: string[] = [];
+    try {
+      const d = await fetchNicoWatchV3Guest(id);
+      const tags = Array.isArray(d?.tag?.items)
+        ? d.tag.items.map((t: any) => String(t?.name || '').trim()).filter((t: string) => t.length >= 2)
+        : [];
+      for (const t of tags.slice(0, 4)) {
+        if (!terms.includes(t)) terms.push(t);
+      }
+      const titleTerms = extractShortKeywordTerms(String(d?.video?.title || ''));
+      for (const w of titleTerms) {
+        if (!terms.includes(w)) terms.push(w);
+      }
+    } catch {}
+    for (const w of extractShortKeywordTerms(qHint)) {
+      if (!terms.includes(w)) terms.push(w);
+    }
+    if (terms.length > 0) {
+      if (relatedKeywordHintCache.size > 150) relatedKeywordHintCache.clear();
+      relatedKeywordHintCache.set(id, { terms, expiresAt: now + 15 * 60 * 1000 });
+    }
+    return terms;
+  }
+
   app.get('/api/nico/related/:id', async (req, res) => {
     const id = sanitizeId(req.params.id);
+    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(30, Math.max(10, parseInt(String(req.query.limit || '18'), 10) || 18));
+    const qHint = String(req.query.q || '').trim();
+
     try {
-      const resp = await fetch(
-        `https://nvapi.nicovideo.jp/v1/recommend?recipeId=video_watch_recommendation&videoId=${encodeURIComponent(id)}&site=nicovideo&_frontendId=6`,
-        { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5000) }
-      );
-      if (!resp.ok) return res.json({ success: false, items: [] });
-      const json = await resp.json();
-      const items = (json?.data?.items || [])
-        .filter((it: any) => it?.contentType === 'video' && it?.content?.id)
-        .slice(0, 14)
-        .map((it: any) => mapNvapiEssentialToVideo(it.content));
-      return res.json({ success: true, items });
-    } catch (err) {
-      return res.json({ success: false, items: [] });
+      let recItems: any[] = [];
+      const now = Date.now();
+      const cached = relatedRecommendCache.get(id);
+      if (cached && cached.expiresAt > now) {
+        recItems = cached.items;
+      } else {
+        const resp = await fetch(
+          `https://nvapi.nicovideo.jp/v1/recommend?recipeId=video_watch_recommendation&videoId=${encodeURIComponent(id)}&site=nicovideo&_frontendId=6`,
+          { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(7000) }
+        );
+        if (resp.ok) {
+          const json = await resp.json();
+          recItems = (json?.data?.items || [])
+            .filter((it: any) => it?.contentType === 'video' && it?.content?.id)
+            .map((it: any) => mapNvapiEssentialToVideo(it.content));
+          if (recItems.length > 0) {
+            if (relatedRecommendCache.size > 100) relatedRecommendCache.clear();
+            relatedRecommendCache.set(id, { items: recItems, expiresAt: now + 5 * 60 * 1000 });
+          }
+        }
+      }
+
+      if (page === 1 && recItems.length > 0) {
+        const slice = recItems.slice(0, limit);
+        return res.json({
+          success: true,
+          items: slice,
+          page: 1,
+          hasMore: true
+        });
+      }
+
+      const startIdx = (page - 1) * limit;
+      if (page > 1 && startIdx < recItems.length) {
+        const recSlice = recItems.slice(startIdx, startIdx + limit);
+        if (recSlice.length >= Math.min(8, limit)) {
+          return res.json({
+            success: true,
+            items: recSlice,
+            page,
+            hasMore: true
+          });
+        }
+      }
+
+      const candidateTerms = await getRelatedSearchTerms(id, qHint);
+      if (candidateTerms.length === 0) {
+        const recLeft = startIdx < recItems.length ? recItems.slice(startIdx) : [];
+        return res.json({ success: true, items: recLeft, page, hasMore: false });
+      }
+
+      const recPages = recItems.length > 0 ? Math.max(1, Math.ceil(recItems.length / limit)) : 0;
+      const snapPage = recPages === 0
+        ? page
+        : Math.max(1, page - recPages + (startIdx < recItems.length ? 1 : 0));
+
+      let snapResult: { items: any[]; total: number; hasNext: boolean } = { items: [], total: 0, hasNext: false };
+      for (const term of candidateTerms) {
+        try {
+          const attempt = await searchNiconicoSnapshot({
+            q: term,
+            sort: 'v',
+            order: 'd',
+            page: snapPage,
+            limit
+          });
+          if (attempt.items.length > 0) {
+            snapResult = attempt;
+            break;
+          }
+        } catch {}
+      }
+
+      const recLeft = startIdx < recItems.length ? recItems.slice(startIdx) : [];
+      const seen = new Set<string>([id, ...recLeft.map((v: any) => v.nicoId || v.id)]);
+      const combined = [...recLeft];
+      for (const item of snapResult.items) {
+        const key = item.nicoId || item.id;
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        combined.push(item);
+      }
+      return res.json({
+        success: true,
+        items: combined,
+        page,
+        hasMore: Boolean(snapResult.hasNext)
+      });
+    } catch {
+      return res.json({ success: false, items: [], page, hasMore: false });
     }
   });
 
@@ -3327,12 +3554,31 @@ export function createApiApp(): express.Express {
   app.get('/api/nico/user/:userId', async (req, res) => {
     const userId = String(req.params.userId || '').replace(/\D/g, '');
     if (!userId) return res.status(400).json({ success: false, error: 'Invalid userId' });
+    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const pageSize = Math.min(100, Math.max(12, parseInt(String(req.query.pageSize || '60'), 10) || 60));
     try {
+      if (page > 1) {
+        const vRes = await fetch(
+          `https://nvapi.nicovideo.jp/v3/users/${userId}/videos?sortKey=registeredAt&sortOrder=desc&pageSize=${pageSize}&page=${page}`,
+          { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6000) }
+        );
+        const vJson = vRes.ok ? await vRes.json() : null;
+        const videos = (vJson?.data?.items || []).map(mapNvapiEssentialToVideo);
+        const totalVideos = Number(vJson?.data?.totalCount || 0);
+        return res.json({
+          success: true,
+          totalVideos,
+          videos,
+          page,
+          hasMore: videos.length > 0 && (totalVideos > page * pageSize || videos.length >= pageSize)
+        });
+      }
+
       const [uRes, vRes, mRes, sRes] = await Promise.all([
-        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5000) }),
-        fetch(`https://nvapi.nicovideo.jp/v3/users/${userId}/videos?sortKey=registeredAt&sortOrder=desc&pageSize=24&page=1`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5000) }),
-        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/mylists?sampleItemCount=3`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5000) }),
-        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/series?page=1&pageSize=12`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5000) })
+        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6000) }),
+        fetch(`https://nvapi.nicovideo.jp/v3/users/${userId}/videos?sortKey=registeredAt&sortOrder=desc&pageSize=${pageSize}&page=1`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6000) }),
+        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/mylists?sampleItemCount=5`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6000) }),
+        fetch(`https://nvapi.nicovideo.jp/v1/users/${userId}/series?page=1&pageSize=30`, { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6000) })
       ]);
 
       const uJson = uRes.ok ? await uRes.json() : null;
@@ -3355,6 +3601,7 @@ export function createApiApp(): express.Express {
       };
 
       const videos = (vJson?.data?.items || []).map(mapNvapiEssentialToVideo);
+      const totalVideos = Number(vJson?.data?.totalCount || videos.length);
       const mylists = (mJson?.data?.mylists || []).map((m: any) => ({
         id: String(m.id),
         name: String(m.name),
@@ -3371,8 +3618,10 @@ export function createApiApp(): express.Express {
       return res.json({
         success: true,
         user,
-        totalVideos: Number(vJson?.data?.totalCount || videos.length),
+        totalVideos,
         videos,
+        page: 1,
+        hasMore: videos.length > 0 && (totalVideos > videos.length || videos.length >= pageSize),
         mylists,
         series
       });
@@ -3387,8 +3636,8 @@ export function createApiApp(): express.Express {
     if (!mylistId) return res.status(400).json({ success: false, error: 'Invalid mylistId' });
     try {
       const resp = await fetch(
-        `https://nvapi.nicovideo.jp/v2/mylists/${mylistId}?pageSize=30&page=1`,
-        { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(5000) }
+        `https://nvapi.nicovideo.jp/v2/mylists/${mylistId}?pageSize=100&page=1`,
+        { headers: NICO_API_HEADERS, signal: AbortSignal.timeout(6000) }
       );
       if (!resp.ok) return res.status(resp.status).json({ success: false, error: 'Mylist fetch failed' });
       const json = await resp.json();

@@ -130,9 +130,9 @@ export interface AppSettings {
   thumbMethod: 'direct' | 'server';
   nicoPlayMethod: 'proxy' | 'direct';
   autoPlay?: boolean;
-  subtitleEnabled?: boolean;
   searchConvertEnabled?: boolean;
   vercelApiUrl?: string;
   danmakuSpeed: number; // in seconds, default 8
+  danmakuDirection: 'rtl' | 'ltr'; // 'rtl' = 右→左, 'ltr' = 左→右
   danmakuFontSize: number; // default 24
 }

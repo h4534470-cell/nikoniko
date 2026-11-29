@@ -75,6 +75,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       <img
                         src={sub.avatar}
                         alt={sub.name}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />

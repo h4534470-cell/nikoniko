@@ -94,20 +94,20 @@ export function getDistributedCandidates(): AutoNodeInfo[] {
   WORKER_SERVER_URLS.forEach((u, i) => {
     list.push({
       baseUrl: u,
-      label: `Cloudflare Worker #${i + 1} (${u.replace(/^https?:\/\//, '')})`
+      label: `Cloudflare Worker #${i + 1}`
     });
   });
   RENDER_SERVER_URLS.forEach((u, i) => {
     list.push({
       baseUrl: u,
-      label: `Render #${i + 1} (${u.replace(/^https?:\/\//, '')})`
+      label: `Render #${i + 1}`
     });
   });
   const vercelUrl = getConfiguredVercelUrl();
   if (vercelUrl && !list.some((item) => item.baseUrl === vercelUrl)) {
     list.push({
       baseUrl: vercelUrl,
-      label: `Vercel API (${vercelUrl.replace(/^https?:\/\//, '')})`
+      label: '外部 Vercel API'
     });
   }
   return list;

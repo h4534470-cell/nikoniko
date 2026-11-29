@@ -300,24 +300,26 @@ export function getSettings(): AppSettings {
     thumbMethod: 'server',
     nicoPlayMethod: 'proxy',
     autoPlay: true,
-    subtitleEnabled: true,
     searchConvertEnabled: true,
     vercelApiUrl: '',
     danmakuSpeed: 8,
+    danmakuDirection: 'rtl',
     danmakuFontSize: 24
   };
   try {
     const raw = safeStorage.getItem(KEYS.SETTINGS);
     if (raw) {
       const parsed = JSON.parse(raw);
+      const speedRaw = Number(parsed.danmakuSpeed);
       return {
         ...defaults,
         ...parsed,
         thumbMethod: parsed.thumbMethod === 'direct' ? 'direct' : 'server',
         autoPlay: parsed.autoPlay !== false,
-        subtitleEnabled: parsed.subtitleEnabled !== false,
         searchConvertEnabled: parsed.searchConvertEnabled !== false,
-        vercelApiUrl: typeof parsed.vercelApiUrl === 'string' ? parsed.vercelApiUrl : ''
+        vercelApiUrl: typeof parsed.vercelApiUrl === 'string' ? parsed.vercelApiUrl : '',
+        danmakuSpeed: Number.isFinite(speedRaw) && speedRaw >= 3 && speedRaw <= 20 ? speedRaw : 8,
+        danmakuDirection: parsed.danmakuDirection === 'ltr' ? 'ltr' : 'rtl'
       };
     }
   } catch {}
