@@ -95,6 +95,13 @@ export function isGasRuntime(): boolean {
   );
 }
 
+function getNativeFetch(): typeof fetch {
+  if (typeof window !== 'undefined' && typeof (window as any).__zeroNativeFetch === 'function') {
+    return (window as any).__zeroNativeFetch;
+  }
+  return fetch;
+}
+
 function hasGasScriptBridge(): boolean {
   if (typeof window === 'undefined') return false;
   const w = window as any;
@@ -279,23 +286,31 @@ export async function apiFetch(
   init?: RequestInit,
   method: AppSettings['apiRouteMethod'] = 'auto'
 ): Promise<Response> {
+  const nativeFetch = getNativeFetch();
+
   if (!path.startsWith('/')) {
-    return fetch(path, init);
+    return nativeFetch(path, init);
   }
 
   const inGas = isGasRuntime();
+  const isStatefulJobPath =
+    path.startsWith('/api/dl/progress/') ||
+    path.startsWith('/api/dl/file/') ||
+    path.startsWith('/api/dl/cancel/');
 
   if (method === 'direct' && inGas && hasGasScriptBridge()) {
     try {
       const gasResp = await gasRunProxy(path, init);
-      if (gasResp.status < 500) return gasResp;
+      if (gasResp.status < 500 && (gasResp.status !== 404 || isStatefulJobPath)) {
+        return gasResp;
+      }
     } catch {}
   }
 
   if (method !== 'auto') {
     const base = resolveApiBaseUrl(method);
     try {
-      const resp = await fetch(base ? `${base}${path}` : path, init);
+      const resp = await nativeFetch(base ? `${base}${path}` : path, init);
       if (resp.status === 429) {
         emitQuotaExceeded();
       }
@@ -323,10 +338,14 @@ export async function apiFetch(
     const node = ordered[i];
     const target = node.baseUrl ? `${node.baseUrl}${path}` : path;
     try {
-      const resp = await fetch(target, init);
+      const resp = await nativeFetch(target, init);
       lastResp = resp;
       if (resp.status === 429) {
         sawQuota = true;
+        rerollAutoNode(node.baseUrl);
+        continue;
+      }
+      if (resp.status === 404 && !isStatefulJobPath) {
         rerollAutoNode(node.baseUrl);
         continue;
       }

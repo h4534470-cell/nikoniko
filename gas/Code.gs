@@ -199,7 +199,8 @@ function gasApiProxy(path, method, headersObj, bodyText) {
         return payload;
       }
       lastPayload = payload;
-      if (status !== 502 && status !== 503 && status !== 504 && status !== 429) {
+      var retryable404 = status === 404 && pathname.indexOf('/api/dl/progress/') !== 0 && pathname.indexOf('/api/dl/file/') !== 0;
+      if (!retryable404 && status !== 502 && status !== 503 && status !== 504 && status !== 429) {
         break;
       }
     } catch (err) {

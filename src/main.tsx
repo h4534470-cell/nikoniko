@@ -2,6 +2,44 @@ import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import { apiFetch, isGasRuntime } from './utils/apiRoute';
+import { getSettings } from './utils/storage';
+
+if (typeof window !== 'undefined' && isGasRuntime() && typeof window.fetch === 'function') {
+  const nativeFetch = window.fetch.bind(window);
+  (window as any).__zeroNativeFetch = nativeFetch;
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    try {
+      const rawUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : typeof Request !== 'undefined' && input instanceof Request
+              ? input.url
+              : '';
+      let apiPath = '';
+      if (rawUrl.startsWith('/api/')) {
+        apiPath = rawUrl;
+      } else if (rawUrl && window.location?.origin && rawUrl.startsWith(`${window.location.origin}/api/`)) {
+        apiPath = rawUrl.slice(window.location.origin.length);
+      }
+      if (apiPath) {
+        const mergedInit: RequestInit =
+          typeof Request !== 'undefined' && input instanceof Request
+            ? {
+                method: init?.method || input.method,
+                headers: init?.headers || input.headers,
+                signal: init?.signal || input.signal,
+                ...init
+              }
+            : init || {};
+        return apiFetch(apiPath, mergedInit, getSettings().apiRouteMethod || 'auto');
+      }
+    } catch {}
+    return nativeFetch(input, init);
+  };
+}
 
 interface Props {
   children: ReactNode;
