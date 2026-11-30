@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { AppSettings } from '../types';
 import { getSettings, saveSettings } from '../utils/storage';
+import { apiFetch, resolveApiBaseUrl } from '../utils/apiRoute';
 import { Settings2, Check, RefreshCw } from 'lucide-react';
 
 export const SettingsView: React.FC = () => {
@@ -20,15 +21,10 @@ export const SettingsView: React.FC = () => {
   const testPing = async () => {
     setIsPinging(true);
     setPingStatus('測定中...');
-    const targetBase =
-      settings.apiRouteMethod === 'render'
-        ? 'https://nikoniko-4.onrender.com'
-        : settings.apiRouteMethod === 'worker'
-          ? 'https://niconico-3.na8526130.workers.dev'
-          : '';
+    const targetBase = resolveApiBaseUrl(settings.apiRouteMethod);
     const start = performance.now();
     try {
-      const resp = await fetch(`${targetBase}/api/health`);
+      const resp = await apiFetch('/api/health', undefined, settings.apiRouteMethod);
       const ms = Math.max(1, Math.round(performance.now() - start));
       setPingStatus(
         resp.ok

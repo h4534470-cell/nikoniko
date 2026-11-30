@@ -3,7 +3,7 @@ import Hls from 'hls.js';
 import { Video, ViewType, Review, ChannelSubscription, Playlist, NicoComment, LiveProgram, LiveChatComment, AppSettings } from './types';
 import { INITIAL_VIDEOS, INITIAL_REVIEWS } from './data/mockVideos';
 import { downloadNiconicoInBrowser } from './utils/nicoDownload';
-import { buildApiUrl, apiFetch, getAutoNodeDisplayInfo, rerollAutoNode, getLiveViewerId, getConfiguredVercelUrl, RENDER_SERVER_URLS, QUOTA_EXCEEDED_EVENT, QUOTA_EXCEEDED_MESSAGE, LIVE_CAPACITY_FULL_MESSAGE } from './utils/apiRoute';
+import { buildApiUrl, apiFetch, isGasRuntime, getAutoNodeDisplayInfo, rerollAutoNode, getLiveViewerId, getConfiguredVercelUrl, RENDER_SERVER_URLS, QUOTA_EXCEEDED_EVENT, QUOTA_EXCEEDED_MESSAGE, LIVE_CAPACITY_FULL_MESSAGE } from './utils/apiRoute';
 import { ThumbImg, resolveThumbnailDataUrl } from './components/ThumbImg';
 import { convertSearchQuery, toSearchHiragana, getLocalSearchSuggestions, getLocalKanjiCandidates, SearchConversionResult } from './utils/searchQuery';
 import { buildFullscreenDanmakuCues } from './utils/subtitles';
@@ -265,7 +265,7 @@ export default function App() {
   const getStreamUrl = (v: Video) => {
     if (v.videoUrl) return v.videoUrl;
     const vid = v.nicoId || v.id;
-    return `/api/video/stream/${encodeURIComponent(vid)}`;
+    return apiUrl(`/api/video/stream/${encodeURIComponent(vid)}`);
   };
 
   const getEmbedUrl = (v: Video) => {
@@ -503,8 +503,9 @@ export default function App() {
       return { primary: String(data?.primary || '').trim(), candidates: cands };
     };
 
-    // 同一オリジンAPIは最新の /api/search/convert を常に持つため auto/direct では最優先
+    // 同一オリジンAPIは最新の /api/search/convert を常に持つため auto/direct では最優先（GAS環境では apiCall を直接使用）
     const trySameOrigin = async () => {
+      if (isGasRuntime()) throw new Error('GAS runtime uses routed API');
       const res = await fetch(path, { signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return parsePayload(await res.json());
@@ -515,7 +516,7 @@ export default function App() {
       return parsePayload(await res.json());
     };
 
-    if (settings.apiRouteMethod === 'auto' || settings.apiRouteMethod === 'direct') {
+    if (!isGasRuntime() && (settings.apiRouteMethod === 'auto' || settings.apiRouteMethod === 'direct')) {
       try {
         const localRes = await trySameOrigin();
         if (localRes.candidates.length > 0) return localRes;
@@ -531,11 +532,12 @@ export default function App() {
       const routedRes = await tryRoutedApi();
       if (routedRes.candidates.some((c) => c.kind === 'ime')) return routedRes;
     } catch {}
-    try {
-      return await trySameOrigin();
-    } catch {
-      return { primary: '', candidates: [] };
+    if (!isGasRuntime()) {
+      try {
+        return await trySameOrigin();
+      } catch {}
     }
+    return { primary: '', candidates: [] };
   };
 
   useEffect(() => {
@@ -1660,7 +1662,7 @@ export default function App() {
       ...(vercelBase || isHostedVercel
         ? [{ id: 'vercel' as const, url: `${vercelBase}/api/health` }]
         : []),
-      { id: 'direct', url: '/api/health' }
+      { id: 'direct', url: isGasRuntime() ? apiUrl('/api/health') : '/api/health' }
     ];
     setApiBenchmarks({
       auto: { loading: true, ms: null, ok: null },
@@ -1932,7 +1934,7 @@ export default function App() {
   const fetchChannelEndpointJson = async (path: string) => {
     const preferSameOrigin =
       settings.apiRouteMethod === 'auto' || settings.apiRouteMethod === 'direct';
-    if (preferSameOrigin) {
+    if (preferSameOrigin && !isGasRuntime()) {
       try {
         const localRes = await fetch(path);
         if (localRes.ok) {
@@ -1954,6 +1956,9 @@ export default function App() {
         }
       }
     } catch {}
+    if (isGasRuntime()) {
+      throw new Error('チャンネル情報の取得に失敗しました');
+    }
     const fallbackRes = await fetch(path);
     return fallbackRes.json();
   };
@@ -2830,7 +2835,7 @@ export default function App() {
     setDlInspectError(null);
     setDlInspectedInfo(null);
     try {
-      const res = await fetch('/api/dl/inspect', {
+      const res = await apiCall('/api/dl/inspect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: target })
@@ -2945,7 +2950,7 @@ export default function App() {
     }
 
     try {
-      const startRes = await fetch('/api/dl/start', {
+      const startRes = await apiCall('/api/dl/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2966,7 +2971,7 @@ export default function App() {
 
       dlIntervalRef.current = window.setInterval(async () => {
         try {
-          const pRes = await fetch(`/api/dl/progress/${jobId}`);
+          const pRes = await apiCall(`/api/dl/progress/${jobId}`);
           if (pRes.status === 404) {
             if (dlIntervalRef.current) {
               clearInterval(dlIntervalRef.current);
@@ -2975,7 +2980,7 @@ export default function App() {
             const safeTitle = title.replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 80) || 'video';
             const ext = format === 'mp3' ? 'm4a' : format === 'webm' ? 'webm' : 'mp4';
             const fileName = format === 'mp3' ? `${safeTitle}.${ext}` : `${safeTitle}_${quality}p.${ext}`;
-            const directUrl = `/api/dl/direct?url=${encodeURIComponent(targetUrl)}&format=${encodeURIComponent(format)}&quality=${encodeURIComponent(quality)}&title=${encodeURIComponent(title)}`;
+            const directUrl = apiUrl(`/api/dl/direct?url=${encodeURIComponent(targetUrl)}&format=${encodeURIComponent(format)}&quality=${encodeURIComponent(quality)}&title=${encodeURIComponent(title)}`);
             setDlProgress(100);
             setDlStageText('直接ダウンロードを開始しています...');
             setDlProgressSize('直接保存');
@@ -3004,7 +3009,7 @@ export default function App() {
               clearInterval(dlIntervalRef.current);
               dlIntervalRef.current = null;
             }
-            const fileUrl = `/api/dl/file/${jobId}`;
+            const fileUrl = apiUrl(`/api/dl/file/${jobId}`);
             const fileName = pData.fileName || `video.${format === 'mp3' ? 'm4a' : format}`;
             const sizeMb = pData.fileSize ? `${(pData.fileSize / (1024 * 1024)).toFixed(1)} MB` : pData.totalSize || '';
 
@@ -3053,7 +3058,7 @@ export default function App() {
       dlAbortRef.current = null;
     }
     if (dlActiveJobId && !dlActiveJobId.startsWith('nico-') && !dlReadyFileUrl) {
-      fetch(`/api/dl/cancel/${dlActiveJobId}`, { method: 'POST' }).catch(() => {});
+      apiCall(`/api/dl/cancel/${dlActiveJobId}`, { method: 'POST' }).catch(() => {});
     }
     setIsDownloadingOverlay(false);
     setDlProgress(0);
@@ -3070,7 +3075,7 @@ export default function App() {
     setDlRecentJobs((prev) => prev.filter((item) => item.jobId !== jobId));
     if (!jobId.startsWith('nico-')) {
       try {
-        await fetch(`/api/dl/job/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+        await apiCall(`/api/dl/job/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
       } catch {}
     }
   };
@@ -3085,7 +3090,7 @@ export default function App() {
     setDlRecentJobs([]);
     await Promise.all(
       targets.map((jobId) =>
-        fetch(`/api/dl/job/${encodeURIComponent(jobId)}`, { method: 'DELETE' }).catch(() => {})
+        apiCall(`/api/dl/job/${encodeURIComponent(jobId)}`, { method: 'DELETE' }).catch(() => {})
       )
     );
   };

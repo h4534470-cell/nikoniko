@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js",
+    "build:gas": "npm run build && node scripts/build-gas.mjs",
     "start": "node server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

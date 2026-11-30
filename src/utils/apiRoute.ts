@@ -82,15 +82,110 @@ export function getLiveViewerId(): string {
   return created;
 }
 
+const GAS_PROXY_TIMEOUT_MS = 25000;
+
+export function isGasRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location?.hostname || '').toLowerCase();
+  const w = window as any;
+  return Boolean(
+    (w.google && w.google.script && w.google.script.run) ||
+    host.endsWith('.googleusercontent.com') ||
+    host === 'script.google.com'
+  );
+}
+
+function hasGasScriptBridge(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as any;
+  return Boolean(w.google && w.google.script && typeof w.google.script.run === 'object');
+}
+
+async function gasRunProxy(path: string, init?: RequestInit): Promise<Response> {
+  if (!hasGasScriptBridge()) {
+    throw new Error('GAS bridge unavailable');
+  }
+  const method = String(init?.method || 'GET').toUpperCase();
+  const headersObj: Record<string, string> = {};
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        headersObj[k] = v;
+      });
+    } else if (Array.isArray(init.headers)) {
+      init.headers.forEach(([k, v]) => {
+        headersObj[k] = v;
+      });
+    } else {
+      Object.assign(headersObj, init.headers as Record<string, string>);
+    }
+  }
+  const bodyText = typeof init?.body === 'string' ? init.body : '';
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('GAS proxy timeout'));
+    }, GAS_PROXY_TIMEOUT_MS);
+
+    try {
+      (window as any).google.script.run
+        .withSuccessHandler((res: any) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          if (!res || typeof res.status !== 'number') {
+            reject(new Error('Invalid GAS proxy response'));
+            return;
+          }
+          const ct = String(res.contentType || 'application/json; charset=utf-8');
+          let bodyPayload: BodyInit = String(res.body ?? '');
+          if (res.isBase64 && typeof res.body === 'string') {
+            try {
+              const bin = atob(res.body);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              bodyPayload = bytes;
+            } catch {}
+          }
+          resolve(
+            new Response(bodyPayload, {
+              status: res.status,
+              headers: { 'Content-Type': ct }
+            })
+          );
+        })
+        .withFailureHandler((err: any) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err?.message || err || 'GAS proxy error')));
+        })
+        .gasApiProxy(path, method, headersObj, bodyText);
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    }
+  });
+}
+
 export function getDistributedCandidates(): AutoNodeInfo[] {
   const isHostedOnVercel =
     typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app');
-  const list: AutoNodeInfo[] = [
-    {
-      baseUrl: '',
-      label: isHostedOnVercel ? 'Vercel API (同一オリジン)' : 'メインサーバー (同一オリジン)'
-    }
-  ];
+  const inGas = isGasRuntime();
+  const list: AutoNodeInfo[] = inGas
+    ? []
+    : [
+        {
+          baseUrl: '',
+          label: isHostedOnVercel ? 'Vercel API (同一オリジン)' : 'メインサーバー (同一オリジン)'
+        }
+      ];
   WORKER_SERVER_URLS.forEach((u, i) => {
     list.push({
       baseUrl: u,
@@ -147,8 +242,8 @@ export function resolveApiBaseUrl(method?: AppSettings['apiRouteMethod']): strin
   if (method === 'render2') return RENDER_SERVER_URLS[1] || RENDER_SERVER_URLS[0];
   if (method === 'render3') return RENDER_SERVER_URLS[2] || RENDER_SERVER_URLS[0];
   if (method === 'worker') return CF_WORKER_URL;
-  if (method === 'vercel') return getConfiguredVercelUrl();
-  if (method === 'direct') return '';
+  if (method === 'vercel') return getConfiguredVercelUrl() || (isGasRuntime() ? CF_WORKER_URL : '');
+  if (method === 'direct') return isGasRuntime() ? CF_WORKER_URL : '';
   return getAutoNodeDisplayInfo().baseUrl;
 }
 
@@ -188,13 +283,29 @@ export async function apiFetch(
     return fetch(path, init);
   }
 
+  const inGas = isGasRuntime();
+
+  if (method === 'direct' && inGas && hasGasScriptBridge()) {
+    try {
+      const gasResp = await gasRunProxy(path, init);
+      if (gasResp.status < 500) return gasResp;
+    } catch {}
+  }
+
   if (method !== 'auto') {
     const base = resolveApiBaseUrl(method);
-    const resp = await fetch(base ? `${base}${path}` : path, init);
-    if (resp.status === 429) {
-      emitQuotaExceeded();
+    try {
+      const resp = await fetch(base ? `${base}${path}` : path, init);
+      if (resp.status === 429) {
+        emitQuotaExceeded();
+      }
+      return resp;
+    } catch (err) {
+      if (inGas && hasGasScriptBridge()) {
+        return gasRunProxy(path, init);
+      }
+      throw err;
     }
-    return resp;
   }
 
   const candidates = getDistributedCandidates();
@@ -240,6 +351,14 @@ export async function apiFetch(
     } catch (err) {
       lastErr = err;
       rerollAutoNode(node.baseUrl);
+    }
+  }
+
+  if (inGas && hasGasScriptBridge()) {
+    try {
+      return await gasRunProxy(path, init);
+    } catch (gasErr) {
+      lastErr = gasErr;
     }
   }
 
