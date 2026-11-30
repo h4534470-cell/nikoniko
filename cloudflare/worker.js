@@ -506,9 +506,41 @@ export default {
       );
     }
 
-    // 6. 一般API全転送（3台Render分散＆自動フェイルオーバー）
+    // 6. VOD stream-info エッジキャッシュ（60秒・プリフェッチ高速化・生放送lvは除外）
+    if (path === '/api/freemake/stream-info' && request.method.toUpperCase() === 'GET') {
+      const targetParam = String(url.searchParams.get('url') || '');
+      const isLiveTarget = /\blv\d+\b/i.test(targetParam);
+      const nicoMatch = targetParam.match(/\b((?:sm|so|nm)\d+)\b/i);
+      const seed = nicoMatch ? `nico:${nicoMatch[1].toLowerCase()}` : `stream:${targetParam}`;
+      if (!isLiveTarget && !url.searchParams.has('refresh')) {
+        return proxyEdgeCached(
+          request,
+          origins,
+          (origin) => `${origin}${path}${url.search}`,
+          ctx,
+          seed,
+          60
+        );
+      }
+      return fetchWithOriginFailover(
+        origins,
+        (origin) => `${origin}${path}${url.search}`,
+        request,
+        hashPickIndex(seed, origins.length)
+      );
+    }
+
+    // 7. 一般API全転送（同一動画IDは同じRenderノードへ一貫ハッシュ＋自動フェイルオーバー）
     if (path.startsWith('/api/')) {
-      const seed = `${path}:${url.searchParams.get('q') || url.searchParams.get('url') || Date.now()}`;
+      const targetOrId =
+        url.searchParams.get('id') ||
+        url.searchParams.get('url') ||
+        path.match(/\/((?:sm|so|nm|lv)\d+)\b/i)?.[1] ||
+        '';
+      const nicoIdFromTarget = String(targetOrId).match(/\b((?:sm|so|nm|lv)\d+)\b/i)?.[1]?.toLowerCase();
+      const seed = nicoIdFromTarget
+        ? `nico:${nicoIdFromTarget}`
+        : `${path}:${url.searchParams.get('q') || targetOrId || Date.now()}`;
       return fetchWithOriginFailover(
         origins,
         (origin) => `${origin}${path}${url.search}`,

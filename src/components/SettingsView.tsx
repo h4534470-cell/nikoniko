@@ -24,7 +24,7 @@ export const SettingsView: React.FC = () => {
       settings.apiRouteMethod === 'render'
         ? 'https://nikoniko-4.onrender.com'
         : settings.apiRouteMethod === 'worker'
-          ? 'https://niconico-2.na8526130.workers.dev'
+          ? 'https://niconico-3.na8526130.workers.dev'
           : '';
     const start = performance.now();
     try {

@@ -1,4 +1,4 @@
-name = "niconico-2"
+name = "niconico-3"
 main = "worker.js"
 compatibility_date = "2024-11-01"
 

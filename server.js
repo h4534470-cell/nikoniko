@@ -606,25 +606,47 @@ function createApiApp() {
         const sortedVideos = [...availableVideos.length ? availableVideos : media.contents.videos].sort(
           (a, b) => extractHeight(b.id) - extractHeight(a.id)
         );
-        const vChoice = sortedVideos.find((v) => extractHeight(v.id) <= targetHeight) || sortedVideos[sortedVideos.length - 1] || media.contents.videos[0];
+        const candidatesUnderTarget = sortedVideos.filter((v) => extractHeight(v.id) <= targetHeight);
+        const regularCandidates = candidatesUnderTarget.filter((v) => !String(v.id || "").includes("lowest"));
+        const pool = regularCandidates.length > 0 ? regularCandidates : candidatesUnderTarget.length > 0 ? candidatesUnderTarget : [sortedVideos[sortedVideos.length - 1] || media.contents.videos[0]];
+        const seenHeights = /* @__PURE__ */ new Set();
+        const abrVideos = [];
+        for (const v of pool) {
+          const h = extractHeight(v.id);
+          if (!seenHeights.has(h)) {
+            seenHeights.add(h);
+            abrVideos.push(v);
+          }
+        }
+        const vChoice = abrVideos[0] || sortedVideos[sortedVideos.length - 1] || media.contents.videos[0];
         const aChoice = media.contents.audios.find((a) => a.isAvailable) || media.contents.audios[0];
-        const postRes = await fetch(`https://nvapi.nicovideo.jp/v1/watch/${id}/access-rights/hls?actionTrackId=${trackId}`, {
+        const outputs = (abrVideos.length > 0 ? abrVideos : [vChoice]).slice(0, 4).map((v) => [v.id, aChoice.id]);
+        const postHeaders = {
+          "Accept": "application/json;charset=utf-8",
+          "Content-Type": "application/json",
+          "X-Access-Right-Key": accessRightKey,
+          "X-Request-With": "https://www.nicovideo.jp",
+          "X-Frontend-Id": "6",
+          "X-Frontend-Version": "0",
+          "Cookie": cookieHeader,
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Origin": "https://www.nicovideo.jp",
+          "Referer": `https://www.nicovideo.jp/watch/${id}`
+        };
+        let postRes = await fetch(`https://nvapi.nicovideo.jp/v1/watch/${id}/access-rights/hls?actionTrackId=${trackId}`, {
           method: "POST",
-          headers: {
-            "Accept": "application/json;charset=utf-8",
-            "Content-Type": "application/json",
-            "X-Access-Right-Key": accessRightKey,
-            "X-Request-With": "https://www.nicovideo.jp",
-            "X-Frontend-Id": "6",
-            "X-Frontend-Version": "0",
-            "Cookie": cookieHeader,
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Origin": "https://www.nicovideo.jp",
-            "Referer": `https://www.nicovideo.jp/watch/${id}`
-          },
-          body: JSON.stringify({ outputs: [[vChoice.id, aChoice.id]] }),
+          headers: postHeaders,
+          body: JSON.stringify({ outputs }),
           signal: AbortSignal.timeout(7e3)
         });
+        if (!postRes.ok && outputs.length > 1) {
+          postRes = await fetch(`https://nvapi.nicovideo.jp/v1/watch/${id}/access-rights/hls?actionTrackId=${trackId}`, {
+            method: "POST",
+            headers: postHeaders,
+            body: JSON.stringify({ outputs: [[vChoice.id, aChoice.id]] }),
+            signal: AbortSignal.timeout(7e3)
+          });
+        }
         if (!postRes.ok) return null;
         const postCookies = postRes.headers.getSetCookie ? postRes.headers.getSetCookie() : [postRes.headers.get("set-cookie")];
         const allCookies = [...htmlCookies, ...postCookies].filter((c) => typeof c === "string").map((c) => c.split(";")[0]).join("; ");
@@ -826,18 +848,42 @@ Cookie: ${allCookies}\r
           resp = await fetch(url, { headers, signal: AbortSignal.timeout(12e3) });
         }
       }
-      const buf = Buffer.from(await resp.arrayBuffer());
       res.status(resp.status);
       res.setHeader("Content-Type", resp.headers.get("content-type") || "video/mp4");
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Content-Length", buf.length);
+      const cl = resp.headers.get("content-length");
+      if (cl) res.setHeader("Content-Length", cl);
       const cr = resp.headers.get("content-range");
       if (cr) res.setHeader("Content-Range", cr);
-      return res.end(buf);
+      if (resp.ok) {
+        res.setHeader("Cache-Control", "private, max-age=300");
+      }
+      if (!resp.body) return res.end();
+      const reader = resp.body.getReader();
+      let clientClosed = false;
+      const onClose = () => {
+        clientClosed = true;
+        reader.cancel().catch(() => {
+        });
+      };
+      req.on("close", onClose);
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done || clientClosed) break;
+          if (value && value.byteLength > 0) {
+            res.write(Buffer.from(value));
+          }
+        }
+      } finally {
+        req.off("close", onClose);
+      }
+      return res.end();
     } catch (err) {
       console.error("Segment proxy error:", err);
       if (!res.headersSent) res.status(500).end();
+      else if (!res.writableEnded) res.end();
     }
   });
   const freemakeStreamCache = /* @__PURE__ */ new Map();
@@ -1299,6 +1345,10 @@ Cookie: ${allCookies}\r
           "aac",
           "-movflags",
           "frag_keyframe+empty_moov+default_base_moof",
+          "-frag_duration",
+          "2000000",
+          "-flush_packets",
+          "1",
           "-f",
           "mp4",
           "pipe:1"
@@ -3958,7 +4008,7 @@ Cookie: ${allCookies}\r
       });
     }
     touchLiveViewer(cleanId, viewerKey);
-    const workerBase = String(process.env.CF_WORKER_URL || "https://niconico-2.na8526130.workers.dev").replace(/\/+$/, "");
+    const workerBase = String(process.env.CF_WORKER_URL || "https://niconico-3.na8526130.workers.dev").replace(/\/+$/, "");
     const useWorkerProxy = Boolean(workerBase && req.path.startsWith("/api/tools/nikoniko"));
     const masterCacheKey = `master:${cleanId}:${qualityMode}:${useWorkerProxy ? "w" : "d"}`;
     if (!forceRefresh) {
@@ -4039,7 +4089,7 @@ Cookie: ${allCookies}\r
     const qParam = String(req.query.quality || "").toLowerCase();
     const qualityMode = qParam === "audio_only" ? "audio_only" : qParam === "high" ? "high" : qParam === "normal" ? "normal" : "low";
     const rawTk = String(req.query.tk || "");
-    const workerBase = String(process.env.CF_WORKER_URL || "https://niconico-2.na8526130.workers.dev").replace(/\/+$/, "");
+    const workerBase = String(process.env.CF_WORKER_URL || "https://niconico-3.na8526130.workers.dev").replace(/\/+$/, "");
     const useWorkerProxy = Boolean(workerBase && req.query.via === "worker");
     const viaQuery = useWorkerProxy ? "&via=worker" : "";
     const subProxyBase = useWorkerProxy ? `${workerBase}/live/${encodeURIComponent(cleanId)}/proxy` : "/api/nico/live/hls/proxy";

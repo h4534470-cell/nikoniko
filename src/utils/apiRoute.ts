@@ -34,7 +34,7 @@ export const RENDER_SERVER_URLS: string[] =
 export const WORKER_SERVER_URLS: string[] =
   envWorkerUrls.length > 0
     ? envWorkerUrls
-    : ['https://niconico-2.na8526130.workers.dev', 'https://niconico.na8526130.workers.dev'];
+    : ['https://niconico-3.na8526130.workers.dev', 'https://niconico.na8526130.workers.dev'];
 
 export const RENDER_SERVER_URL = RENDER_SERVER_URLS[0];
 export const CF_WORKER_URL = WORKER_SERVER_URLS[0];

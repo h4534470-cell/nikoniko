@@ -995,6 +995,117 @@ export default function App() {
   const loadedStreamKeyRef = useRef<string>('');
   const prevAlertIdsRef = useRef<string>('');
 
+  type StreamPrefetchEntry = {
+    ts: number;
+    status?: number;
+    rawText?: string;
+    data?: any;
+    promise?: Promise<{ status: number; rawText: string; data: any } | null>;
+  };
+  const streamPrefetchCacheRef = useRef<Map<string, StreamPrefetchEntry>>(new Map());
+  const prefetchHoverTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    return () => {
+      prefetchHoverTimersRef.current.forEach((t) => window.clearTimeout(t));
+      prefetchHoverTimersRef.current.clear();
+    };
+  }, []);
+
+  const getStreamPrefetchSpec = (
+    v: Video,
+    qualityOverride?: string,
+    audioOnlyOverride?: boolean
+  ) => {
+    const targetUrl =
+      v.url ||
+      (v.nicoId
+        ? (v.isLive || /^lv\d+$/i.test(v.nicoId)
+            ? `https://live.nicovideo.jp/watch/${v.nicoId}`
+            : `https://www.nicovideo.jp/watch/${v.nicoId}`)
+        : v.id);
+    const isLiveBroadcast = Boolean(v.isLive);
+    const q = String(qualityOverride || freemakeQuality || '720');
+    const audioOnly = audioOnlyOverride ?? radioMode;
+    const viewerId = getLiveViewerId();
+    const liveParams = isLiveBroadcast
+      ? `&liveQuality=low&vid=${encodeURIComponent(viewerId)}`
+      : '';
+    const endpoint = `/api/freemake/stream-info?url=${encodeURIComponent(targetUrl)}&quality=${encodeURIComponent(q)}${audioOnly ? '&audioOnly=1' : ''}${liveParams}`;
+    const cacheKey = `${targetUrl}::${q}::${audioOnly ? '1' : '0'}::${isLiveBroadcast ? 'low' : 'vod'}::${settings.apiRouteMethod}`;
+    return { targetUrl, isLiveBroadcast, viewerId, endpoint, cacheKey };
+  };
+
+  const prefetchVideoStreamInfo = (
+    v: Video | null | undefined,
+    options?: { quality?: string; audioOnly?: boolean; immediate?: boolean }
+  ): Promise<{ status: number; rawText: string; data: any } | null> => {
+    if (!v || !v.id) return Promise.resolve(null);
+    if (v.isLive && !options?.immediate) return Promise.resolve(null);
+    const { endpoint, cacheKey } = getStreamPrefetchSpec(v, options?.quality, options?.audioOnly);
+    const cache = streamPrefetchCacheRef.current;
+    const existing = cache.get(cacheKey);
+    const now = Date.now();
+    if (existing) {
+      if (existing.promise) return existing.promise;
+      if (existing.data?.ok && now - existing.ts < 90_000) {
+        return Promise.resolve({
+          status: existing.status ?? 200,
+          rawText: existing.rawText ?? '',
+          data: existing.data
+        });
+      }
+    }
+    if (cache.size >= 24) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+    }
+    const promise = (async () => {
+      try {
+        const resp = await apiCall(endpoint);
+        const rawText = await resp.text();
+        let data: any = null;
+        try {
+          data = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          data = null;
+        }
+        if (resp.ok && data?.ok && data?.streamUrl) {
+          cache.set(cacheKey, { ts: Date.now(), status: resp.status, rawText, data });
+        } else {
+          cache.delete(cacheKey);
+        }
+        return { status: resp.status, rawText, data };
+      } catch {
+        cache.delete(cacheKey);
+        return null;
+      }
+    })();
+    cache.set(cacheKey, { ts: now, promise });
+    return promise;
+  };
+
+  const scheduleVideoPrefetch = (v: Video) => {
+    if (!v || v.isLive) return;
+    const key = v.nicoId || v.id;
+    const prevTimer = prefetchHoverTimersRef.current.get(key);
+    if (prevTimer) window.clearTimeout(prevTimer);
+    const timer = window.setTimeout(() => {
+      prefetchHoverTimersRef.current.delete(key);
+      void prefetchVideoStreamInfo(v);
+    }, 90);
+    prefetchHoverTimersRef.current.set(key, timer);
+  };
+
+  const cancelVideoPrefetch = (v: Video) => {
+    const key = v.nicoId || v.id;
+    const prevTimer = prefetchHoverTimersRef.current.get(key);
+    if (prevTimer) {
+      window.clearTimeout(prevTimer);
+      prefetchHoverTimersRef.current.delete(key);
+    }
+  };
+
   const getActiveMediaEl = (): HTMLMediaElement | null => {
     if (radioMode && playerMode !== 'embed') {
       return audioRef.current;
@@ -1251,35 +1362,65 @@ export default function App() {
       });
     };
 
-    const viewerId = getLiveViewerId();
-    const isLiveBroadcast = Boolean(currentVideo.isLive);
+    const { endpoint: streamInfoEndpoint, cacheKey: streamInfoCacheKey, isLiveBroadcast, viewerId } =
+      getStreamPrefetchSpec(currentVideo, freemakeQuality, radioMode);
 
     (async () => {
       try {
-        const liveParams = isLiveBroadcast
-          ? `&liveQuality=low&vid=${encodeURIComponent(viewerId)}`
-          : '';
-        const resp = await apiCall(
-          `/api/freemake/stream-info?url=${encodeURIComponent(targetUrl)}&quality=${encodeURIComponent(freemakeQuality)}${radioMode ? '&audioOnly=1' : ''}${liveParams}`
-        );
-        const rawText = await resp.text();
+        let respStatus = 0;
+        let respOk = false;
+        let rawText = '';
         let data: any = null;
-        try {
-          data = rawText ? JSON.parse(rawText) : null;
-        } catch {
-          data = null;
+
+        const cachedPrefetch = streamPrefetchCacheRef.current.get(streamInfoCacheKey);
+        if (cachedPrefetch) {
+          if (cachedPrefetch.promise) {
+            const prefRes = await cachedPrefetch.promise;
+            if (prefRes) {
+              respStatus = prefRes.status;
+              respOk = prefRes.status >= 200 && prefRes.status < 300;
+              rawText = prefRes.rawText;
+              data = prefRes.data;
+            }
+          } else if (cachedPrefetch.data?.ok && Date.now() - cachedPrefetch.ts < 90_000) {
+            respStatus = cachedPrefetch.status ?? 200;
+            respOk = true;
+            rawText = cachedPrefetch.rawText ?? '';
+            data = cachedPrefetch.data;
+          }
+        }
+
+        if (!data) {
+          const resp = await apiCall(streamInfoEndpoint);
+          respStatus = resp.status;
+          respOk = resp.ok;
+          rawText = await resp.text();
+          try {
+            data = rawText ? JSON.parse(rawText) : null;
+          } catch {
+            data = null;
+          }
+          if (respOk && data?.ok && data?.streamUrl) {
+            streamPrefetchCacheRef.current.set(streamInfoCacheKey, {
+              ts: Date.now(),
+              status: respStatus,
+              rawText,
+              data
+            });
+          }
         }
         if (cancelled) return;
 
-        if (resp.status === 429 || data?.code === 'QUOTA_EXCEEDED') {
+        if (respStatus === 429 || data?.code === 'QUOTA_EXCEEDED') {
           setQuotaBanner(QUOTA_EXCEEDED_MESSAGE);
           throw new Error(`QUOTA_EXCEEDED:${QUOTA_EXCEEDED_MESSAGE}`);
         }
-        if (data?.code === 'LIVE_CAPACITY_FULL' || (resp.status === 503 && String(data?.error || '').includes('満員'))) {
+        if (data?.code === 'LIVE_CAPACITY_FULL' || (respStatus === 503 && String(data?.error || '').includes('満員'))) {
           throw new Error(`LIVE_CAPACITY_FULL:${data?.error || LIVE_CAPACITY_FULL_MESSAGE}`);
         }
-        if (!resp.ok || !data?.ok || !data?.streamUrl) {
-          throw new Error(data?.error || `ストリーム取得に失敗しました (HTTP ${resp.status})`);
+        if (!respOk || !data?.ok || !data?.streamUrl) {
+          streamPrefetchCacheRef.current.delete(streamInfoCacheKey);
+          throw new Error(data?.error || `ストリーム取得に失敗しました (HTTP ${respStatus})`);
         }
 
         const rawStreamUrl = String(data.streamUrl);
@@ -1324,12 +1465,21 @@ export default function App() {
                     fragLoadingRetryDelay: 1000
                   }
                 : {
-                    maxBufferLength: 25
+                    // 初回は低解像度(360p/480p)セグメントで即座に再生開始し、2セグメント目以降で目標画質へ引き上げ
+                    startLevel: 0,
+                    abrEwmaDefaultEstimate: 500000,
+                    abrBandWidthFactor: 0.9,
+                    abrBandWidthUpFactor: 0.75,
+                    maxBufferLength: 12,
+                    maxMaxBufferLength: 24,
+                    maxBufferSize: 16 * 1000 * 1000,
+                    startFragPrefetch: true
                   })
             });
             hlsRef.current = hls;
             let networkRetries = 0;
             let mediaRetries = 0;
+            let vodUpgradePending = !isLiveBroadcast;
             hls.loadSource(resolvedStreamUrl);
             hls.attachMedia(mediaEl);
             hls.on(Hls.Events.MANIFEST_PARSED, (_ev, parsedData) => {
@@ -1338,15 +1488,33 @@ export default function App() {
                 // 生放送はデフォルト低画質レベルを上限に設定し通信量を削減
                 hls.autoLevelCapping = 0;
                 hls.currentLevel = 0;
+              } else if (!isLiveBroadcast && Array.isArray(parsedData?.levels) && parsedData.levels.length > 1) {
+                const fastLevelIdx = parsedData.levels.findIndex((lvl) => (lvl.height || 0) >= 360);
+                const startIdx = fastLevelIdx >= 0 ? fastLevelIdx : 0;
+                hls.startLevel = startIdx;
+                hls.currentLevel = startIdx;
+                vodUpgradePending = startIdx < parsedData.levels.length - 1;
               }
               networkRetries = 0;
               setVideoLoadingPercent(100);
               setIsVideoLoading(false);
               trySafePlay(mediaEl);
             });
-            hls.on(Hls.Events.FRAG_BUFFERED, () => {
+            hls.on(Hls.Events.FRAG_BUFFERED, (_ev, fragData) => {
               networkRetries = 0;
               mediaRetries = 0;
+              if (
+                vodUpgradePending &&
+                !isLiveBroadcast &&
+                hls.levels.length > 1 &&
+                fragData?.frag?.type === 'main' &&
+                fragData?.frag?.sn !== 'initSegment'
+              ) {
+                vodUpgradePending = false;
+                const topIdx = hls.levels.length - 1;
+                hls.currentLevel = -1;
+                hls.nextLevel = topIdx;
+              }
             });
             hls.on(Hls.Events.ERROR, (_event, errData) => {
               if (!errData.fatal || cancelled) return;
@@ -1485,7 +1653,7 @@ export default function App() {
     const isHostedVercel = typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app');
     const targets: Array<{ id: AppSettings['apiRouteMethod']; url: string }> = [
       { id: 'auto', url: autoHealthUrl },
-      { id: 'worker', url: 'https://niconico-2.na8526130.workers.dev/health' },
+      { id: 'worker', url: 'https://niconico-3.na8526130.workers.dev/health' },
       { id: 'render', url: `${RENDER_SERVER_URLS[0]}/api/health` },
       { id: 'render2', url: `${RENDER_SERVER_URLS[1]}/api/health` },
       { id: 'render3', url: `${RENDER_SERVER_URLS[2]}/api/health` },
@@ -1992,8 +2160,12 @@ export default function App() {
     setIsAutoMutedFallback(false);
     setNextAutoPlayState(null);
     const targetMode: 'freemake' | 'embed' | 'custom' = modeOverride || 'freemake';
+    const nextQuality = qualityOverride || freemakeQuality;
     if (qualityOverride) {
       setFreemakeQuality(qualityOverride);
+    }
+    if (targetMode === 'freemake') {
+      void prefetchVideoStreamInfo(v, { immediate: true, quality: nextQuality, audioOnly: radioMode });
     }
     setPlayerMode(targetMode);
     safeStorage.setItem('playerModePreference', targetMode);
@@ -4065,7 +4237,14 @@ export default function App() {
                     <>
                       <div id="home-results" className="video-grid">
                         {visibleHomeList.map((video, idx) => (
-                          <div key={`${video.id}-${idx}`} className="video-card-grid" onClick={() => playVideo(video)}>
+                          <div
+                            key={`${video.id}-${idx}`}
+                            className="video-card-grid"
+                            onClick={() => playVideo(video)}
+                            onMouseEnter={() => scheduleVideoPrefetch(video)}
+                            onMouseLeave={() => cancelVideoPrefetch(video)}
+                            onTouchStart={() => { if (!video.isLive) void prefetchVideoStreamInfo(video); }}
+                          >
                             <div className="video-card-thumb-wrap">
                               <ThumbImg
                                 src={video.thumbnail}
@@ -4249,7 +4428,14 @@ export default function App() {
                       </div>
                     ) : (
                       searchDisplayedVideos.map((video: Video, idx: number) => (
-                        <div key={`${video.id}-${idx}`} className="video-card-grid" onClick={() => playVideo(video)}>
+                        <div
+                          key={`${video.id}-${idx}`}
+                          className="video-card-grid"
+                          onClick={() => playVideo(video)}
+                          onMouseEnter={() => scheduleVideoPrefetch(video)}
+                          onMouseLeave={() => cancelVideoPrefetch(video)}
+                          onTouchStart={() => { if (!video.isLive) void prefetchVideoStreamInfo(video); }}
+                        >
                           <div className="video-card-thumb-wrap">
                             <ThumbImg
                               src={video.thumbnail}
@@ -4333,7 +4519,14 @@ export default function App() {
                   </div>
                 ) : (
                   playHistory.map((video) => (
-                    <div key={video.id} className="video-card-grid" onClick={() => playVideo(video)}>
+                    <div
+                      key={video.id}
+                      className="video-card-grid"
+                      onClick={() => playVideo(video)}
+                      onMouseEnter={() => scheduleVideoPrefetch(video)}
+                      onMouseLeave={() => cancelVideoPrefetch(video)}
+                      onTouchStart={() => { if (!video.isLive) void prefetchVideoStreamInfo(video); }}
+                    >
                       <div className="video-card-thumb-wrap">
                         <ThumbImg
                           src={video.thumbnail}
@@ -4498,7 +4691,14 @@ export default function App() {
                     ) : (
                       <div className="video-grid">
                         {playlists[selectedPlaylistIndex].videos.map((v) => (
-                          <div key={v.id} className="video-card-grid" onClick={() => playVideo(v)}>
+                          <div
+                            key={v.id}
+                            className="video-card-grid"
+                            onClick={() => playVideo(v)}
+                            onMouseEnter={() => scheduleVideoPrefetch(v)}
+                            onMouseLeave={() => cancelVideoPrefetch(v)}
+                            onTouchStart={() => { if (!v.isLive) void prefetchVideoStreamInfo(v); }}
+                          >
                             <div className="video-card-thumb-wrap">
                               <ThumbImg
                                 src={v.thumbnail}
@@ -4665,7 +4865,14 @@ export default function App() {
                             <h4 style={{ margin: '0 0 10px' }}>{channelProfile.selectedMylistName}（{channelProfile.selectedMylistVideos.length}本）</h4>
                             <div className="video-grid">
                               {channelProfile.selectedMylistVideos.map((v) => (
-                                <div key={v.id} className="video-card-grid" onClick={() => playVideo(v)}>
+                                <div
+                                  key={v.id}
+                                  className="video-card-grid"
+                                  onClick={() => playVideo(v)}
+                                  onMouseEnter={() => scheduleVideoPrefetch(v)}
+                                  onMouseLeave={() => cancelVideoPrefetch(v)}
+                                  onTouchStart={() => { if (!v.isLive) void prefetchVideoStreamInfo(v); }}
+                                >
                                   <div className="video-card-thumb-wrap">
                                     <ThumbImg
                                       src={v.thumbnail}
@@ -4693,7 +4900,14 @@ export default function App() {
                             ? channelProfile.videos
                             : videos.filter((v) => v.channel === channelData.name)
                           ).map((video) => (
-                            <div key={video.id} className="video-card-grid" onClick={() => playVideo(video)}>
+                            <div
+                              key={video.id}
+                              className="video-card-grid"
+                              onClick={() => playVideo(video)}
+                              onMouseEnter={() => scheduleVideoPrefetch(video)}
+                              onMouseLeave={() => cancelVideoPrefetch(video)}
+                              onTouchStart={() => { if (!video.isLive) void prefetchVideoStreamInfo(video); }}
+                            >
                               <div className="video-card-thumb-wrap">
                                 <ThumbImg
                                   src={video.thumbnail}
@@ -7654,7 +7868,14 @@ export default function App() {
                         <h3 style={{ marginTop: 0 }}>関連動画</h3>
                         <div id="related-results" className="related-list">
                           {relatedVideos.map((r) => (
-                            <div key={r.id} className="related-card" onClick={() => playVideo(r)}>
+                            <div
+                              key={r.id}
+                              className="related-card"
+                              onClick={() => playVideo(r)}
+                              onMouseEnter={() => scheduleVideoPrefetch(r)}
+                              onMouseLeave={() => cancelVideoPrefetch(r)}
+                              onTouchStart={() => { if (!r.isLive) void prefetchVideoStreamInfo(r); }}
+                            >
                               <ThumbImg
                                 src={r.thumbnail}
                                 alt={r.title}
