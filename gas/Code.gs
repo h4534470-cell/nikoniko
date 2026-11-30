@@ -38,7 +38,9 @@ function isBinaryContentType_(ct) {
     low.indexOf('image/') === 0 ||
     low.indexOf('video/') === 0 ||
     low.indexOf('audio/') === 0 ||
-    low.indexOf('application/octet-stream') === 0
+    low.indexOf('application/octet-stream') === 0 ||
+    low.indexOf('binary/octet-stream') === 0 ||
+    low.indexOf('application/mp4') === 0
   );
 }
 

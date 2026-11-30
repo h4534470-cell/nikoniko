@@ -2909,6 +2909,7 @@ export default function App() {
           title,
           quality: quality || '720',
           audioOnly,
+          routeMethod: settings.apiRouteMethod,
           signal: controller.signal,
           onProgress: (p) => {
             setDlProgress(p.percent);

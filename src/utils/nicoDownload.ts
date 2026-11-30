@@ -1,4 +1,7 @@
 // Zero-ffmpeg pure TypeScript Niconico HLS fMP4 downloader & muxer (Web Crypto AES-128-CBC + ISO-BMFF)
+import { apiFetch } from './apiRoute';
+import { getSettings } from './storage';
+import { AppSettings } from '../types';
 
 interface IsoBox {
   type: string;
@@ -254,10 +257,12 @@ export async function downloadNiconicoInBrowser(opts: {
   title: string;
   quality: string;
   audioOnly: boolean;
+  routeMethod?: AppSettings['apiRouteMethod'];
   signal?: AbortSignal;
   onProgress?: (p: NicoDownloadProgress) => void;
 }): Promise<NicoDownloadResult> {
   const { nicoId, title, quality, audioOnly, signal, onProgress } = opts;
+  const routeMethod = opts.routeMethod || getSettings().apiRouteMethod || 'auto';
   const safeTitle = title.replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 80) || nicoId;
   const startedAt = Date.now();
   let downloadedBytes = 0;
@@ -275,14 +280,42 @@ export async function downloadNiconicoInBrowser(opts: {
 
   report(5, 'ニコニコ動画ストリームを解析中...');
 
-  const masterRes = await fetch(
-    `/api/nico/hls/${encodeURIComponent(nicoId)}/master.m3u8?quality=${encodeURIComponent(quality)}${audioOnly ? '&audioOnly=1' : ''}`,
-    { signal }
-  );
+  const masterPath = `/api/nico/hls/${encodeURIComponent(nicoId)}/master.m3u8?quality=${encodeURIComponent(quality)}${audioOnly ? '&audioOnly=1' : ''}`;
+  const masterRes = await apiFetch(masterPath, { signal }, routeMethod);
   if (!masterRes.ok) {
     throw new Error(`ストリーム情報の取得に失敗しました (${masterRes.status})`);
   }
   const masterText = await masterRes.text();
+
+  let pinnedOrigin = '';
+  try {
+    if (masterRes.url && /^https?:\/\//i.test(masterRes.url)) {
+      const parsedOrigin = new URL(masterRes.url).origin;
+      if (
+        !parsedOrigin.includes('googleusercontent.com') &&
+        !parsedOrigin.includes('script.google.com')
+      ) {
+        pinnedOrigin = parsedOrigin;
+      }
+    }
+  } catch {}
+
+  const performFetch = async (url: string): Promise<Response> => {
+    if (url.startsWith('/')) {
+      if (pinnedOrigin) {
+        try {
+          const direct = await fetch(`${pinnedOrigin}${url}`, { signal });
+          if (direct.ok || (direct.status !== 502 && direct.status !== 503 && direct.status !== 504 && direct.status !== 429)) {
+            return direct;
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        }
+      }
+      return apiFetch(url, { signal }, routeMethod);
+    }
+    return fetch(url, { signal });
+  };
 
   const fetchWithRetry = async (url: string, label: string, maxAttempts = 3): Promise<Response> => {
     let lastStatus = 0;
@@ -290,7 +323,7 @@ export async function downloadNiconicoInBrowser(opts: {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       try {
-        const res = await fetch(url, { signal });
+        const res = await performFetch(url);
         if (res.ok) return res;
         lastStatus = res.status;
         if (attempt < maxAttempts && (res.status === 403 || res.status === 408 || res.status === 429 || res.status >= 500)) {
@@ -419,7 +452,8 @@ export async function downloadNiconicoInBrowser(opts: {
     };
   }
 
-  const videoPlaylistText = await (await fetch(videoPlaylistUrl, { signal })).text();
+  const videoPlaylistRes = await fetchWithRetry(videoPlaylistUrl, '映像プレイリストの取得に失敗しました');
+  const videoPlaylistText = await videoPlaylistRes.text();
   const hasSeparateAudio = Boolean(audioMatch?.[1]);
   const videoTrack = await fetchTrack(
     videoPlaylistText,
@@ -430,7 +464,8 @@ export async function downloadNiconicoInBrowser(opts: {
 
   let audioTrack: { init?: Uint8Array; segments: Uint8Array[] } | null = null;
   if (audioMatch?.[1]) {
-    const audioPlaylistText = await (await fetch(audioMatch[1], { signal })).text();
+    const audioPlaylistRes = await fetchWithRetry(audioMatch[1], '音声プレイリストの取得に失敗しました');
+    const audioPlaylistText = await audioPlaylistRes.text();
     audioTrack = await fetchTrack(audioPlaylistText, 66, 26, '音声データを取得・復号中');
   }
 
